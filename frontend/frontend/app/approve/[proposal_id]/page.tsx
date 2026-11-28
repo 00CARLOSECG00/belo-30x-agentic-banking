@@ -34,6 +34,7 @@ import {
   getRouteTimeLabel,
   RouteComparison,
 } from '@/components/route-comparison'
+import { SupportEscalation } from '@/components/support-escalation'
 
 // The signed part of a magic link travels after "#t=", so it never reaches server logs.
 function readLinkValue(): string {
@@ -334,6 +335,12 @@ export default function Approve() {
                 {error}
               </p>
             )}
+            <div className="support-flush">
+              <SupportEscalation
+                proposal={proposal}
+                approvalToken={access === 'magic_link' ? (linkValue ?? '') : ''}
+              />
+            </div>
             <div className="approval-safe">
               <LockKeyhole size={13} /> Tu aprobación está protegida con firma criptográfica.
             </div>

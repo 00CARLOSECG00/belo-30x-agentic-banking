@@ -18,6 +18,7 @@ const STAGE_LABELS: Record<AuditStepEntry['stage'], string> = {
   HUMAN_ROUTE_OVERRIDE: 'Cambio manual de ruta',
   HUMAN_DECISION: 'Decisión humana',
   MCP_EXECUTED: 'Ejecución en Belo MCP',
+  ESCALATED_TO_SUPPORT: 'Escalado a Soporte Belo',
 }
 
 const ACTOR_LABELS: Record<AuditStepEntry['actor'], string> = {
@@ -26,6 +27,7 @@ const ACTOR_LABELS: Record<AuditStepEntry['actor'], string> = {
   POLICY_ENGINE: 'Motor de Políticas',
   HUMAN: 'Usuario',
   BELO_MCP: 'Belo MCP Executor',
+  COMPLIANCE: 'Soporte / Compliance Belo',
 }
 
 function extractAuditRef(entry: AuditStepEntry, proposal: ProposalResponse | null): string {

@@ -91,7 +91,14 @@ from app.schemas.proposals import (
     ProposalResponse,
 )
 from app.schemas.rules import UserRuleConfig
+from app.schemas.support import EscalationRequest, EscalationResponse, SupportTicket
 from app.simulator.event_generator import build_scenario_event, list_scenarios
+from app.support.tickets import (
+    ESCALATABLE_STATUSES,
+    build_ticket,
+    get_support_ticket,
+    ticket_to_metadata,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -169,6 +176,20 @@ def get_current_user(
             detail="La sesión ya no es válida porque el usuario no existe.",
         )
     return UserSessionInfo.model_validate(sanitize_user(user))
+
+
+def get_optional_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> Optional[UserSessionInfo]:
+    """Validate the session only when a Bearer token is sent.
+
+    Approval surfaces reached through a Magic Link have no session, so endpoints shared
+    between the web app and the mobile link accept anonymous callers, but still reject a
+    token that is present and invalid.
+    """
+    if credentials is None:
+        return None
+    return get_current_user(credentials)
 
 
 class UserOnboardRequest(BaseModel):
@@ -1297,6 +1318,85 @@ async def fetch_proposal_audit(proposal_id: str) -> list[AuditStepEntry]:
             status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
         )
     return get_proposal_audit_logs(proposal_id)
+
+
+@app.post("/api/proposals/{proposal_id}/escalate", response_model=EscalationResponse)
+async def escalate_proposal_to_support(
+    proposal_id: str,
+    payload: EscalationRequest | None = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    x_approval_token: Optional[str] = Header(default=None),
+) -> EscalationResponse:
+    """UC12: open a simulated Belo Support review ticket when the risk persists."""
+    proposal = get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(
+            status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
+        )
+    _authorize_decision(proposal, credentials, x_approval_token, "APPROVE")
+    if proposal.status not in ESCALATABLE_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Solo se escalan operaciones con riesgo persistente "
+                f"({', '.join(sorted(ESCALATABLE_STATUSES))}); "
+                f"esta propuesta está en estado '{proposal.status}'."
+            ),
+        )
+
+    existing = get_support_ticket(proposal_id)
+    if existing is not None:
+        return EscalationResponse(
+            ticket=existing,
+            already_escalated=True,
+            message=(
+                f"Esta operación ya tiene el ticket {existing.ticket_id} "
+                "abierto en Soporte Belo."
+            ),
+        )
+
+    user_comment = payload.user_comment if payload is not None else None
+    ticket = build_ticket(proposal, user_comment=user_comment)
+    log_step(
+        proposal_id=proposal.id,
+        user_id=proposal.user_id,
+        stage="ESCALATED_TO_SUPPORT",
+        actor="COMPLIANCE",
+        summary=(
+            f"Ticket {ticket.ticket_id} abierto en Soporte Belo (riesgo {ticket.risk_level}, "
+            f"estado {ticket.status}). {ticket.case_summary}"
+        ),
+        metadata=ticket_to_metadata(ticket),
+    )
+    logger.info(
+        "UC12: proposal %s escalated to Belo Support as ticket %s",
+        proposal.id,
+        ticket.ticket_id,
+    )
+    return EscalationResponse(
+        ticket=ticket,
+        already_escalated=False,
+        message=(
+            f"Ticket {ticket.ticket_id} creado. Soporte Belo revisará el caso en "
+            f"hasta {ticket.sla_hours} horas hábiles."
+        ),
+    )
+
+
+@app.get("/api/proposals/{proposal_id}/support-ticket", response_model=Optional[SupportTicket])
+async def fetch_support_ticket(
+    proposal_id: str,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    x_approval_token: Optional[str] = Header(default=None),
+) -> Optional[SupportTicket]:
+    """UC12: return the simulated support ticket of a proposal, or null if never escalated."""
+    proposal = get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(
+            status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
+        )
+    _authorize_decision(proposal, credentials, x_approval_token, "APPROVE")
+    return get_support_ticket(proposal_id)
 
 
 @app.get("/api/proposals/{proposal_id}/audit-pdf")

@@ -190,8 +190,31 @@ export interface AuditStepEntry {
     | 'HUMAN_ROUTE_OVERRIDE'
     | 'HUMAN_DECISION'
     | 'MCP_EXECUTED'
-  actor: 'SYSTEM' | 'LLM_AGENT' | 'POLICY_ENGINE' | 'HUMAN' | 'BELO_MCP'
+    | 'ESCALATED_TO_SUPPORT'
+  actor: 'SYSTEM' | 'LLM_AGENT' | 'POLICY_ENGINE' | 'HUMAN' | 'BELO_MCP' | 'COMPLIANCE'
   summary: string
   metadata: Record<string, unknown>
   created_at: string
+}
+
+export type SupportTicketStatus = 'IN_REVIEW' | 'RESOLVED' | 'DISMISSED'
+
+export interface SupportTicket {
+  ticket_id: string
+  proposal_id: string
+  user_id: string
+  status: SupportTicketStatus
+  risk_level: 'HIGH' | 'MEDIUM'
+  proposal_status: string
+  case_summary: string
+  trigger_reason: string
+  user_comment?: string | null
+  sla_hours: number
+  created_at: string
+}
+
+export interface EscalationResponse {
+  ticket: SupportTicket
+  already_escalated: boolean
+  message: string
 }

@@ -15,11 +15,15 @@ AuditStage = Literal[
     "RULE_EVALUATED",
     "ROUTE_OPTIMIZED",
     "NOTIFIED",
+    "HUMAN_ROUTE_OVERRIDE",
     "HUMAN_DECISION",
     "MCP_EXECUTED",
+    "ESCALATED_TO_SUPPORT",
 ]
 
-AuditActor = Literal["SYSTEM", "LLM_AGENT", "POLICY_ENGINE", "HUMAN", "BELO_MCP"]
+AuditActor = Literal[
+    "SYSTEM", "LLM_AGENT", "POLICY_ENGINE", "HUMAN", "BELO_MCP", "COMPLIANCE"
+]
 
 
 def log_step(
