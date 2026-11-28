@@ -1,11 +1,28 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { useParams } from 'next/navigation'
-import { Activity, ArrowLeft, Check, Clock3, Copy, Download, FileText, Fingerprint, ShieldCheck } from 'lucide-react'
+import {
+  Activity,
+  ArrowLeft,
+  Check,
+  Clock3,
+  Copy,
+  Download,
+  FileText,
+  Fingerprint,
+  ShieldCheck,
+} from 'lucide-react'
 import { config } from '@/config/env'
-import { apiRequest, downloadPdf, formatDateTime, formatProposalStatus, getStoredUser } from '@/lib/api'
+import {
+  apiRequest,
+  downloadPdf,
+  formatDateTime,
+  formatEventTitle,
+  formatProposalStatus,
+  getStoredUser,
+} from '@/lib/api'
 import type { AuditStepEntry, ProposalResponse } from '@/lib/types'
 
 const STAGE_LABELS: Record<AuditStepEntry['stage'], string> = {
@@ -24,6 +41,7 @@ const STAGE_LABELS: Record<AuditStepEntry['stage'], string> = {
 const ACTOR_LABELS: Record<AuditStepEntry['actor'], string> = {
   SYSTEM: 'Sistema Belo',
   LLM_AGENT: 'Agente IA',
+  AGENT: 'Agente IA',
   POLICY_ENGINE: 'Motor de Políticas',
   HUMAN: 'Usuario',
   BELO_MCP: 'Belo MCP Executor',
@@ -43,27 +61,58 @@ function extractAuditRef(entry: AuditStepEntry, proposal: ProposalResponse | nul
 
 export default function Audit() {
   const { proposal_id } = useParams<{ proposal_id: string }>()
-  const [events, setEvents] = useState<AuditStepEntry[]>([])
-  const [proposal, setProposal] = useState<ProposalResponse | null>(null)
+  const [proposals, setProposals] = useState<ProposalResponse[]>([])
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>(() =>
+    proposal_id ? { [proposal_id]: true } : {},
+  )
+  const [auditByProposal, setAuditByProposal] = useState<Record<string, AuditStepEntry[]>>({})
+  const [loadingAuditIds, setLoadingAuditIds] = useState<Record<string, boolean>>({})
+  const [auditErrorById, setAuditErrorById] = useState<Record<string, string>>({})
   const [loading, setLoading] = useState(true)
   const [copied, setCopied] = useState('')
   const [error, setError] = useState('')
-  const [auditPdfBusy, setAuditPdfBusy] = useState(false)
+  const [pdfBusyId, setPdfBusyId] = useState('')
   const [summaryPdfBusy, setSummaryPdfBusy] = useState(false)
 
-  async function handleDownloadAuditPdf() {
-    setAuditPdfBusy(true)
+  const fetchProposalAudit = useCallback(async (targetId: string) => {
+    setLoadingAuditIds((prev) => ({ ...prev, [targetId]: true }))
+    setAuditErrorById((prev) => ({ ...prev, [targetId]: '' }))
+    try {
+      const auditData = await apiRequest<AuditStepEntry[]>(
+        config.endpoints.proposalAudit,
+        {},
+        { proposal_id: targetId },
+      )
+      setAuditByProposal((prev) => ({
+        ...prev,
+        [targetId]: Array.isArray(auditData) ? auditData : [],
+      }))
+    } catch (e) {
+      setAuditErrorById((prev) => ({
+        ...prev,
+        [targetId]:
+          e instanceof Error
+            ? e.message
+            : 'No se pudo cargar el historial de auditoría para esta propuesta.',
+      }))
+    } finally {
+      setLoadingAuditIds((prev) => ({ ...prev, [targetId]: false }))
+    }
+  }, [])
+
+  async function handleDownloadAuditPdf(targetId: string) {
+    setPdfBusyId(targetId)
     setError('')
     try {
       await downloadPdf(
         config.endpoints.proposalAuditPdf,
-        { proposal_id },
-        `belo-auditoria-${proposal_id.slice(0, 8)}.pdf`,
+        { proposal_id: targetId },
+        `belo-auditoria-${targetId.slice(0, 8)}.pdf`,
       )
     } catch (e) {
       setError(e instanceof Error ? e.message : 'No se pudo generar el comprobante PDF.')
     } finally {
-      setAuditPdfBusy(false)
+      setPdfBusyId('')
     }
   }
 
@@ -89,35 +138,64 @@ export default function Audit() {
     let active = true
     setLoading(true)
     setError('')
-    Promise.all([
-      apiRequest<AuditStepEntry[]>(config.endpoints.proposalAudit, {}, { proposal_id }),
-      apiRequest<ProposalResponse>(config.endpoints.proposalDetail, {}, { proposal_id }).catch(
-        () => null,
-      ),
-    ])
-      .then(([auditData, propData]) => {
+
+    const activeUser = getStoredUser()
+    const loadProposals = async () => {
+      try {
+        let list: ProposalResponse[] = []
+        if (activeUser?.id) {
+          const userProps = await apiRequest<ProposalResponse[]>(
+            config.endpoints.userProposals,
+            {},
+            { user_id: activeUser.id },
+          )
+          list = Array.isArray(userProps) ? userProps : []
+        }
+
+        if (proposal_id && !list.some((p) => p.id === proposal_id)) {
+          const current = await apiRequest<ProposalResponse>(
+            config.endpoints.proposalDetail,
+            {},
+            { proposal_id },
+          ).catch(() => null)
+          if (current) {
+            list = [current, ...list]
+          }
+        }
+
         if (!active) return
-        setEvents(Array.isArray(auditData) ? auditData : [])
-        setProposal(propData)
-      })
-      .catch((e) => {
+        setProposals(list)
+      } catch (e) {
         if (active) {
           setError(
             e instanceof Error
               ? e.message
-              : 'No se pudo cargar el historial de auditoría para esta propuesta.',
+              : 'No se pudieron cargar las propuestas para la auditoría.',
           )
         }
-      })
-      .finally(() => {
+      } finally {
         if (active) setLoading(false)
-      })
+      }
+    }
+
+    void loadProposals()
+    if (proposal_id) {
+      setExpandedIds((prev) => ({ ...prev, [proposal_id]: true }))
+      void fetchProposalAudit(proposal_id)
+    }
+
     return () => {
       active = false
     }
-  }, [proposal_id])
+  }, [proposal_id, fetchProposalAudit])
 
-  const statusInfo = proposal ? formatProposalStatus(proposal.status) : null
+  function toggleProposal(targetId: string) {
+    const nextOpen = !expandedIds[targetId]
+    setExpandedIds((prev) => ({ ...prev, [targetId]: nextOpen }))
+    if (nextOpen && !auditByProposal[targetId] && !loadingAuditIds[targetId]) {
+      void fetchProposalAudit(targetId)
+    }
+  }
 
   return (
     <div className="subpage">
@@ -139,15 +217,6 @@ export default function Audit() {
           <button
             type="button"
             className="button-secondary"
-            disabled={auditPdfBusy}
-            onClick={() => void handleDownloadAuditPdf()}
-          >
-            <FileText size={14} />{' '}
-            {auditPdfBusy ? 'Generando PDF...' : 'Descargar comprobante PDF'}
-          </button>
-          <button
-            type="button"
-            className="button-secondary"
             disabled={summaryPdfBusy}
             onClick={() => void handleDownloadSummaryPdf()}
           >
@@ -155,7 +224,7 @@ export default function Audit() {
             {summaryPdfBusy ? 'Generando PDF...' : 'Descargar resumen PDF'}
           </button>
           <span className="audit-secure-pill">
-            <ShieldCheck size={14} /> {statusInfo ? statusInfo.label : 'Registro seguro'}
+            <ShieldCheck size={14} /> Registro seguro
           </span>
         </div>
       </div>
@@ -166,75 +235,232 @@ export default function Audit() {
         </div>
       )}
 
-      <section className="panel audit-panel">
-        <div className="audit-id">
-          <span>
-            <Fingerprint size={16} /> PROPUESTA
-          </span>
-          <strong>{proposal_id}</strong>
-          <button
-            onClick={() => {
-              void navigator.clipboard?.writeText(proposal_id)
-              setCopied(proposal_id)
-            }}
-            aria-label="Copiar ID"
-          >
-            <Copy size={14} />
-            {copied === proposal_id ? 'Copiado' : 'Copiar'}
-          </button>
-        </div>
-
-        {loading ? (
+      {loading ? (
+        <section className="panel audit-panel">
           <div style={{ padding: '20px 0' }}>
             <div className="skeleton-line" />
             <div className="skeleton-line short" />
           </div>
-        ) : events.length === 0 ? (
+        </section>
+      ) : proposals.length === 0 ? (
+        <section className="panel audit-panel">
           <div style={{ padding: '28px 0', textAlign: 'center', color: '#858596' }}>
-            No hay registros de auditoría disponibles para esta propuesta.
+            No hay propuestas disponibles para mostrar en la auditoría.
           </div>
-        ) : (
-          <div className="timeline">
-            {events.map((event, i) => {
-              const refText = extractAuditRef(event, proposal)
-              const isCompleted =
-                i < events.length - 1 ||
-                event.stage === 'MCP_EXECUTED' ||
-                proposal?.status === 'REJECTED' ||
-                proposal?.status === 'BLOCKED_RULE'
-              return (
-                <div className="timeline-item" key={`${event.stage}-${event.step_order}-${i}`}>
-                  <span className={`timeline-marker ${isCompleted ? 'complete' : ''}`}>
-                    {isCompleted ? <Check size={13} /> : <Clock3 size={13} />}
-                  </span>
-                  <div className="timeline-content">
-                    <div className="timeline-heading">
-                      <h3>{STAGE_LABELS[event.stage] || event.stage}</h3>
-                      <time>{formatDateTime(event.created_at)}</time>
+        </section>
+      ) : (
+        <div style={{ display: 'grid', gap: 12 }}>
+          {proposals.map((prop) => {
+            const isExpanded = Boolean(expandedIds[prop.id])
+            const ev = prop.normalized_event
+            const statusInfo = formatProposalStatus(prop.status)
+            const events = auditByProposal[prop.id] ?? []
+            const isLoadingAudit = Boolean(loadingAuditIds[prop.id])
+            const auditError = auditErrorById[prop.id]
+
+            return (
+              <section
+                key={prop.id}
+                className="panel audit-panel"
+                style={{ padding: 0, overflow: 'hidden' }}
+              >
+                <button
+                  type="button"
+                  aria-expanded={isExpanded}
+                  onClick={() => toggleProposal(prop.id)}
+                  style={{
+                    width: '100%',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    padding: '16px 20px',
+                    background: 'transparent',
+                    border: 0,
+                    color: 'inherit',
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        fontSize: 12,
+                        color: '#a3a3b5',
+                        width: 16,
+                        display: 'inline-flex',
+                        justifyContent: 'center',
+                        flexShrink: 0,
+                      }}
+                    >
+                      {isExpanded ? '▼' : '▶'}
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontWeight: 700,
+                          fontSize: 14,
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <span>{formatEventTitle(ev.event_type)}</span>
+                        <span style={{ color: '#858596', fontWeight: 500 }}>
+                          · {ev.merchant_or_target}
+                        </span>
+                      </div>
+                      <small style={{ color: '#858596', fontSize: 11 }}>
+                        {formatDateTime(prop.created_at)} · ID {prop.id.slice(0, 8)}…
+                      </small>
                     </div>
-                    <p>{event.summary}</p>
-                    <div className="timeline-meta">
+                  </div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 10,
+                      flexShrink: 0,
+                      flexWrap: 'wrap',
+                      justifyContent: 'flex-end',
+                    }}
+                  >
+                    <strong style={{ fontSize: 14 }}>
+                      {Number(ev.amount).toLocaleString('es-AR', { maximumFractionDigits: 2 })}{' '}
+                      <small style={{ color: '#858596', fontWeight: 500 }}>{ev.from_currency}</small>
+                    </strong>
+                    <span className={`status-pill ${statusInfo.tone}`}>{statusInfo.label}</span>
+                  </div>
+                </button>
+
+                {isExpanded && (
+                  <div
+                    style={{
+                      borderTop: '1px solid rgba(255,255,255,0.06)',
+                      padding: '18px 20px 22px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        justifyContent: 'space-between',
+                        gap: 12,
+                        flexWrap: 'wrap',
+                        marginBottom: 14,
+                      }}
+                    >
+                      <div style={{ display: 'grid', gap: 4, flex: 1, minWidth: 220 }}>
+                        {prop.human_explanation && (
+                          <p style={{ margin: 0, fontSize: 13 }}>{prop.human_explanation}</p>
+                        )}
+                        {prop.rule_evaluation_reason && (
+                          <small style={{ color: '#9998a9', fontSize: 12 }}>
+                            Regla: {prop.rule_evaluation_reason}
+                          </small>
+                        )}
+                        {prop.selected_route?.description && (
+                          <small style={{ color: '#9998a9', fontSize: 12 }}>
+                            Ruta: {prop.selected_route.description}
+                          </small>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        disabled={pdfBusyId === prop.id}
+                        onClick={() => void handleDownloadAuditPdf(prop.id)}
+                      >
+                        <FileText size={14} />{' '}
+                        {pdfBusyId === prop.id ? 'Generando PDF...' : 'Descargar comprobante PDF'}
+                      </button>
+                    </div>
+
+                    <div className="audit-id" style={{ marginBottom: 16 }}>
                       <span>
-                        <Activity size={13} /> {ACTOR_LABELS[event.actor] || event.actor}
+                        <Fingerprint size={16} /> PROPUESTA
                       </span>
+                      <strong>{prop.id}</strong>
                       <button
                         type="button"
                         onClick={() => {
-                          void navigator.clipboard?.writeText(refText)
-                          setCopied(refText)
+                          void navigator.clipboard?.writeText(prop.id)
+                          setCopied(prop.id)
                         }}
+                        aria-label="Copiar ID"
                       >
-                        <Fingerprint size={13} />
-                        {copied === refText ? 'Copiado' : refText} <Copy size={12} />
+                        <Copy size={14} />
+                        {copied === prop.id ? 'Copiado' : 'Copiar'}
                       </button>
                     </div>
+
+                    {isLoadingAudit ? (
+                      <div style={{ padding: '16px 0' }}>
+                        <div className="skeleton-line" />
+                        <div className="skeleton-line short" />
+                      </div>
+                    ) : auditError ? (
+                      <div className="inline-error" role="alert">
+                        {auditError}
+                      </div>
+                    ) : events.length === 0 ? (
+                      <div style={{ padding: '20px 0', textAlign: 'center', color: '#858596' }}>
+                        No hay registros de auditoría disponibles para esta propuesta.
+                      </div>
+                    ) : (
+                      <div className="timeline">
+                        {events.map((event, i) => {
+                          const refText = extractAuditRef(event, prop)
+                          const isCompleted =
+                            i < events.length - 1 ||
+                            event.stage === 'MCP_EXECUTED' ||
+                            prop.status === 'REJECTED' ||
+                            prop.status === 'BLOCKED_RULE'
+                          return (
+                            <div
+                              className="timeline-item"
+                              key={`${event.stage}-${event.step_order}-${i}`}
+                            >
+                              <span className={`timeline-marker ${isCompleted ? 'complete' : ''}`}>
+                                {isCompleted ? <Check size={13} /> : <Clock3 size={13} />}
+                              </span>
+                              <div className="timeline-content">
+                                <div className="timeline-heading">
+                                  <h3>{STAGE_LABELS[event.stage] || event.stage}</h3>
+                                  <time>{formatDateTime(event.created_at)}</time>
+                                </div>
+                                <p>{event.summary}</p>
+                                <div className="timeline-meta">
+                                  <span>
+                                    <Activity size={13} />{' '}
+                                    {ACTOR_LABELS[event.actor] || event.actor}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      void navigator.clipboard?.writeText(refText)
+                                      setCopied(refText)
+                                    }}
+                                  >
+                                    <Fingerprint size={13} />
+                                    {copied === refText ? 'Copiado' : refText} <Copy size={12} />
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
                   </div>
-                </div>
-              )
-            })}
-          </div>
-        )}
-      </section>
+                )}
+              </section>
+            )
+          })}
+        </div>
+      )}
 
       <div className="audit-note">
         <ShieldCheck size={16} />

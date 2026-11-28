@@ -191,7 +191,7 @@ export interface AuditStepEntry {
     | 'HUMAN_DECISION'
     | 'MCP_EXECUTED'
     | 'ESCALATED_TO_SUPPORT'
-  actor: 'SYSTEM' | 'LLM_AGENT' | 'POLICY_ENGINE' | 'HUMAN' | 'BELO_MCP' | 'COMPLIANCE'
+  actor: 'SYSTEM' | 'LLM_AGENT' | 'AGENT' | 'POLICY_ENGINE' | 'HUMAN' | 'BELO_MCP' | 'COMPLIANCE'
   summary: string
   metadata: Record<string, unknown>
   created_at: string

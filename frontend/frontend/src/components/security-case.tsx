@@ -97,8 +97,6 @@ export function SecurityCasePanel({
           headers,
           body: JSON.stringify({
             content_base64: await readAsDataUrl(file),
-            amount: String(form.get('amount') ?? '').replace(',', '.'),
-            payee: String(form.get('payee') ?? ''),
           }),
         },
         { proposal_id: proposalId },
@@ -172,22 +170,14 @@ export function SecurityCasePanel({
               <FileUp size={22} />
             </span>
             <h2 id="proof-title">Adjuntá el comprobante</h2>
-            <p>Foto o PDF de la factura (hasta 4 MB) y los datos que figuran en ella.</p>
+            <p>Foto o PDF de la factura (hasta 4 MB). Nuestro agente la analizará automáticamente.</p>
             <form className="auth-form" onSubmit={(e) => void submitProof(e)}>
               <label>
                 Archivo
                 <input type="file" name="file" accept={ACCEPTED} required />
               </label>
-              <label>
-                Monto de la factura
-                <input name="amount" inputMode="decimal" placeholder="0.00" required />
-              </label>
-              <label>
-                A quién se le paga
-                <input name="payee" placeholder="Nombre o $belotag" maxLength={120} required />
-              </label>
               <button className="approve-button auth-submit" disabled={busy}>
-                {busy ? 'Revisando…' : 'Enviar y revisar'}
+                {busy ? 'Analizando…' : 'Enviar y analizar'}
               </button>
             </form>
             {error && (
@@ -196,8 +186,8 @@ export function SecurityCasePanel({
               </p>
             )}
             <small>
-              Comprobamos que los datos coincidan y que el archivo no se haya usado antes. No
-              verificamos que el documento sea auténtico.
+              Extraemos el texto del comprobante y el agente verifica que el monto y el comercio
+              coincidan con la operación. Si no coincide, escalará el caso a Soporte Belo.
             </small>
           </div>
         </div>

@@ -96,6 +96,7 @@ from app.simulator.event_generator import build_scenario_event, list_scenarios
 from app.support.tickets import (
     ESCALATABLE_STATUSES,
     build_ticket,
+    escalate_proposal,
     get_support_ticket,
     ticket_to_metadata,
 )
@@ -1344,30 +1345,20 @@ async def escalate_proposal_to_support(
             ),
         )
 
-    existing = get_support_ticket(proposal_id)
-    if existing is not None:
+    user_comment = payload.user_comment if payload is not None else None
+    ticket, already_escalated = escalate_proposal(
+        proposal, user_comment=user_comment, actor="COMPLIANCE"
+    )
+    if already_escalated:
         return EscalationResponse(
-            ticket=existing,
+            ticket=ticket,
             already_escalated=True,
             message=(
-                f"Esta operación ya tiene el ticket {existing.ticket_id} "
+                f"Esta operación ya tiene el ticket {ticket.ticket_id} "
                 "abierto en Soporte Belo."
             ),
         )
 
-    user_comment = payload.user_comment if payload is not None else None
-    ticket = build_ticket(proposal, user_comment=user_comment)
-    log_step(
-        proposal_id=proposal.id,
-        user_id=proposal.user_id,
-        stage="ESCALATED_TO_SUPPORT",
-        actor="COMPLIANCE",
-        summary=(
-            f"Ticket {ticket.ticket_id} abierto en Soporte Belo (riesgo {ticket.risk_level}, "
-            f"estado {ticket.status}). {ticket.case_summary}"
-        ),
-        metadata=ticket_to_metadata(ticket),
-    )
     logger.info(
         "UC12: proposal %s escalated to Belo Support as ticket %s",
         proposal.id,

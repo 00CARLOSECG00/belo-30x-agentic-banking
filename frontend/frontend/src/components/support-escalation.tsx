@@ -28,6 +28,8 @@ interface SupportEscalationProps {
   proposal: ProposalResponse
   /** Signed Magic Link token when rendered outside an authenticated session. */
   approvalToken?: string
+  /** Optional key to re-fetch ticket status (e.g. after agentic proof verification). */
+  refreshKey?: string
   /** Called after a ticket is created, so the parent can refresh the audit trail. */
   onEscalated?: (ticket: SupportTicket) => void
 }
@@ -35,10 +37,15 @@ interface SupportEscalationProps {
 /**
  * UC12 — "Escalar a Soporte Belo".
  *
- * Shown only on proposals whose risk persists. Opens a simulated compliance ticket and
- * renders its ID, case summary and review status. No external system is contacted.
+ * Displays the support ticket card whenever the agent (or compliance) has escalated
+ * a proposal. Manual escalation is only offered for technical `FAILED` operations.
  */
-export function SupportEscalation({ proposal, approvalToken = '', onEscalated }: SupportEscalationProps) {
+export function SupportEscalation({
+  proposal,
+  approvalToken = '',
+  refreshKey = '',
+  onEscalated,
+}: SupportEscalationProps) {
   const [ticket, setTicket] = useState<SupportTicket | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -74,7 +81,7 @@ export function SupportEscalation({ proposal, approvalToken = '', onEscalated }:
 
   useEffect(() => {
     void loadTicket()
-  }, [loadTicket])
+  }, [loadTicket, refreshKey])
 
   async function escalate() {
     setBusy(true)
@@ -112,7 +119,11 @@ export function SupportEscalation({ proposal, approvalToken = '', onEscalated }:
   if (!eligible || loading) return null
 
   if (ticket) {
-    return (
+    if (proposal.status !== 'FAILED') {
+    return null
+  }
+
+  return (
       <div className="support-ticket" role="status">
         <div className="support-ticket-head">
           <span className="support-ticket-icon">
@@ -133,6 +144,10 @@ export function SupportEscalation({ proposal, approvalToken = '', onEscalated }:
         {notice && <p className="support-ticket-notice">{notice}</p>}
       </div>
     )
+  }
+
+  if (proposal.status !== 'FAILED') {
+    return null
   }
 
   return (

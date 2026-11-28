@@ -22,7 +22,7 @@ AuditStage = Literal[
 ]
 
 AuditActor = Literal[
-    "SYSTEM", "LLM_AGENT", "POLICY_ENGINE", "HUMAN", "BELO_MCP", "COMPLIANCE"
+    "SYSTEM", "LLM_AGENT", "AGENT", "POLICY_ENGINE", "HUMAN", "BELO_MCP", "COMPLIANCE"
 ]
 
 

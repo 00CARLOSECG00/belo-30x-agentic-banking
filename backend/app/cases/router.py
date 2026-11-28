@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-from decimal import Decimal
 from typing import Callable, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -15,6 +14,7 @@ from app.audit.logger import log_step
 from app.cases import security_case as cases
 from app.db.repositories import get_proposal, get_proposal_audit_logs, list_user_proposals
 from app.schemas.proposals import ProposalResponse
+from app.support.tickets import escalate_proposal
 
 # Raises 401/403 unless the caller owns the proposal or holds its signed link.
 Authorize = Callable[
@@ -27,8 +27,6 @@ _MAX_ENCODED = cases.MAX_PROOF_BYTES * 4 // 3 + 400_000
 
 class ProofUpload(BaseModel):
     content_base64: str = Field(..., min_length=1, max_length=_MAX_ENCODED)
-    amount: Decimal = Field(..., gt=0, description="Monto que figura en el comprobante")
-    payee: str = Field(..., min_length=1, max_length=120, description="A quién se le paga")
 
 
 def _case_of(proposal: ProposalResponse) -> cases.SecurityCase:
@@ -100,22 +98,34 @@ def build_case_router(authorize: Authorize) -> APIRouter:
             if other.id != proposal.id:
                 used_elsewhere |= cases.proof_hashes(get_proposal_audit_logs(other.id))
 
-        record = cases.check_proof(
-            proposal, data, file_type, upload.amount, upload.payee.strip(), used_elsewhere
-        )
+        analysis = await cases.analyze_proof_file_with_agent(data, file_type, proposal)
+        record = cases.check_proof(proposal, data, file_type, analysis, used_elsewhere)
         cases.store_proof(record, data)
-        failed = ", ".join(c.label.lower() for c in record.checks if not c.passed)
+
+        failed_reasons = [f"{c.label}: {c.detail}" for c in record.checks if not c.passed]
         log_step(
             proposal_id=proposal.id,
             user_id=proposal.user_id,
             stage=cases.PROOF_SUBMITTED,
-            actor="HUMAN",
+            actor="AGENT",
             summary=(
-                f"Comprobante adjuntado ({file_type.upper()}, {max(1, len(data) // 1024)} KB): "
-                + ("coincide con la operación." if record.passed else f"no supera: {failed}.")
+                f"Análisis agéntico del comprobante ({file_type.upper()}, {max(1, len(data) // 1024)} KB): "
+                + (
+                    f"aprobado ({analysis.reasoning})."
+                    if record.passed
+                    else f"discrepancia detectada ({'; '.join(failed_reasons)})."
+                )
             ),
             metadata=record.model_dump(mode="json", exclude={"submitted_at"}),
         )
+
+        if not record.passed:
+            escalate_proposal(
+                proposal,
+                user_comment=f"Escalamiento automático del agente: {'; '.join(failed_reasons)}",
+                actor="AGENT",
+            )
+
         return _case_of(proposal)
 
     return router

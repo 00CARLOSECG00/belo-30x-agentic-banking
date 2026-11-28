@@ -339,6 +339,7 @@ export default function Approve() {
               <SupportEscalation
                 proposal={proposal}
                 approvalToken={access === 'magic_link' ? (linkValue ?? '') : ''}
+                refreshKey={securityCase?.ticket_id ?? ''}
               />
             </div>
             <div className="approval-safe">

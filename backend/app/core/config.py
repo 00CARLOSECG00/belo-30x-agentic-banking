@@ -33,6 +33,7 @@ class Settings(BaseSettings):
 
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "qwen/qwen3.8-27b"
+    OCR_SPACE_API_KEY: str = "helloworld"
 
     FRONTEND_URL: str = "http://localhost:3000"
     FRONTEND_BASE_URL: str = "http://localhost:3000"

@@ -361,26 +361,6 @@ export default function Rules() {
             </div>
           </label>
 
-          <label className="form-label">
-            Canal de notificaciones
-            <span>Medio preferido para alertas y Magic Links</span>
-            <select
-              className="currency-input"
-              style={{ width: '100%', padding: '10px 12px', color: 'inherit', background: 'rgba(255,255,255,0.03)' }}
-              value={rules.notification_channel}
-              onChange={(e) =>
-                setRules({
-                  ...rules,
-                  notification_channel: e.target.value as UserRuleConfig['notification_channel'],
-                })
-              }
-            >
-              <option value="EMAIL_MAGIC_LINK">Email Magic Link + Web</option>
-              <option value="WEB_AND_MOBILE_LINK">Web y enlace móvil</option>
-              <option value="WEB_ONLY">Solo en la app Web</option>
-            </select>
-          </label>
-
           <div className="rule-toggle-row">
             <span className="rule-icon green">
               <ShieldCheck size={17} />

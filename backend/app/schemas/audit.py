@@ -19,7 +19,7 @@ class AuditStepEntry(BaseModel):
         "MCP_EXECUTED",
         "ESCALATED_TO_SUPPORT",
     ]
-    actor: Literal["SYSTEM", "LLM_AGENT", "POLICY_ENGINE", "HUMAN", "BELO_MCP", "COMPLIANCE"]
+    actor: Literal["SYSTEM", "LLM_AGENT", "AGENT", "POLICY_ENGINE", "HUMAN", "BELO_MCP", "COMPLIANCE"]
     summary: str
     metadata: dict = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=datetime.utcnow)

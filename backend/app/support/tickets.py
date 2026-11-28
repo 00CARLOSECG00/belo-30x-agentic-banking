@@ -11,6 +11,7 @@ import hashlib
 from datetime import datetime, timezone
 from typing import Optional
 
+from app.audit.logger import AuditActor, log_step
 from app.db.repositories import get_proposal_audit_logs
 from app.schemas.proposals import ProposalResponse
 from app.schemas.support import SupportRiskLevel, SupportTicket
@@ -101,3 +102,32 @@ def get_support_ticket(proposal_id: str) -> Optional[SupportTicket]:
         if isinstance(payload, dict):
             return SupportTicket.model_validate(payload)
     return None
+
+
+def escalate_proposal(
+    proposal: ProposalResponse,
+    *,
+    user_comment: Optional[str] = None,
+    actor: AuditActor = "COMPLIANCE",
+) -> tuple[SupportTicket, bool]:
+    """Create and persist a Belo Support ticket if one does not already exist.
+
+    Returns ``(ticket, already_escalated)``.
+    """
+    existing = get_support_ticket(proposal.id)
+    if existing is not None:
+        return existing, True
+
+    ticket = build_ticket(proposal, user_comment=user_comment)
+    log_step(
+        proposal_id=proposal.id,
+        user_id=proposal.user_id,
+        stage=ESCALATION_STAGE,
+        actor=actor,
+        summary=(
+            f"Ticket {ticket.ticket_id} abierto en Soporte Belo (riesgo {ticket.risk_level}, "
+            f"estado {ticket.status}). {ticket.case_summary}"
+        ),
+        metadata=ticket_to_metadata(ticket),
+    )
+    return ticket, False
