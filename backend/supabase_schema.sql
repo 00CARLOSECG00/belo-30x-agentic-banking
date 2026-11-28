@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS public.proposals (
     normalized_event jsonb NOT NULL,
     selected_route jsonb,
     alternative_routes jsonb NOT NULL DEFAULT '[]'::jsonb,
+    candidate_routes jsonb NOT NULL DEFAULT '[]'::jsonb,
     status text NOT NULL,
     approval_mode text,
     human_explanation text NOT NULL,

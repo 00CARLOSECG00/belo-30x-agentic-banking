@@ -14,12 +14,20 @@ import {
   getStoredUser,
   isActionableStatus,
 } from '@/lib/api'
-import type { ProposalResponse } from '@/lib/types'
+import type { ProposalResponse, RouteOption } from '@/lib/types'
 import { TokenIcon } from '@/components/app-shell'
+import {
+  getOutputToken,
+  getRouteFeeUsd,
+  getRouteProtocolTitle,
+  getRouteTimeLabel,
+  RouteComparison,
+} from '@/components/route-comparison'
 
 export default function Proposals() {
   const router = useRouter()
   const [rows, setRows] = useState<ProposalResponse[]>([])
+  const [selectedRoutes, setSelectedRoutes] = useState<Record<string, RouteOption>>({})
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -55,14 +63,18 @@ export default function Proposals() {
     void load()
   }, [load])
 
-  async function decide(proposal_id: string, decision: 'APPROVE' | 'REJECT') {
+  async function decide(proposal_id: string, decision: 'APPROVE' | 'REJECT', selectedRouteId?: string) {
     setBusy(proposal_id)
     setNotice('')
     setError('')
     try {
+      const payload: Record<string, unknown> = { decision, decided_via: 'WEB_UI' }
+      if (decision === 'APPROVE' && selectedRouteId) {
+        payload.selected_route_id = selectedRouteId
+      }
       const updated = await apiRequest<ProposalResponse>(
         config.endpoints.proposalDecide,
-        { method: 'POST', body: JSON.stringify({ decision, decided_via: 'WEB_UI' }) },
+        { method: 'POST', body: JSON.stringify(payload) },
         { proposal_id },
       )
       setRows((current) => current.map((p) => (p.id === proposal_id ? updated : p)))
@@ -128,64 +140,92 @@ export default function Proposals() {
           ) : pendingRows.length > 0 ? (
             pendingRows.map((p) => {
               const ev = p.normalized_event
-              const feeUsd = computeRouteFeeUsd(p.selected_route)
-              const routeLabel = p.selected_route?.steps?.[0]?.protocol || ev.to_chain
+              const activeRoute = selectedRoutes[p.id] ?? p.selected_route ?? null
+              const feeUsd = activeRoute
+                ? getRouteFeeUsd(activeRoute)
+                : computeRouteFeeUsd(p.selected_route)
+              const routeLabel = activeRoute ? getRouteProtocolTitle(activeRoute) : ev.to_chain
+              const timeLabel = activeRoute ? getRouteTimeLabel(activeRoute) : null
+              const netOut = activeRoute ? Number(activeRoute.estimated_output ?? 0) : null
+              const outToken = activeRoute
+                ? getOutputToken(activeRoute, ev.to_currency)
+                : ev.to_currency
+              const isCustomRoute = Boolean(
+                activeRoute &&
+                  p.selected_route &&
+                  activeRoute.route_id !== p.selected_route.route_id,
+              )
               return (
-                <article key={p.id} className="proposal-row">
-                  <TokenIcon ticker={ev.from_currency} chain={ev.from_chain} />
-                  <div className="proposal-info">
-                    <strong>
-                      {formatEventTitle(ev.event_type)} <span>· {ev.merchant_or_target}</span>
-                    </strong>
-                    <small>{p.human_explanation || p.rule_evaluation_reason}</small>
-                    <div className="proposal-route">
-                      <span>
-                        <span className="route-dot" /> Ruta sugerida{' '}
-                        <b>
-                          {routeLabel} · ${feeUsd.toFixed(2)}
-                        </b>
-                      </span>
-                      {p.selected_route && (
-                        <span className="route-direct">
-                          Costo {Number(p.selected_route.total_cost_pct).toFixed(2)}%
+                <div key={p.id} className="proposal-card-wrap">
+                  <article className="proposal-row">
+                    <TokenIcon ticker={ev.from_currency} chain={ev.from_chain} />
+                    <div className="proposal-info">
+                      <strong>
+                        {formatEventTitle(ev.event_type)} <span>· {ev.merchant_or_target}</span>
+                      </strong>
+                      <small>{p.human_explanation || p.rule_evaluation_reason}</small>
+                      <div className="proposal-route">
+                        <span>
+                          <span className="route-dot" />{' '}
+                          {isCustomRoute ? 'Ruta elegida' : 'Ruta sugerida'}{' '}
+                          <b>
+                            {routeLabel} · ${feeUsd.toFixed(2)}
+                            {timeLabel ? ` · ${timeLabel}` : ''}
+                          </b>
                         </span>
-                      )}
+                        {activeRoute && (
+                          <span className="route-direct">
+                            Costo {Number(activeRoute.total_cost_pct).toFixed(2)}%
+                            {netOut !== null
+                              ? ` · Neto ${netOut.toLocaleString('es-AR', { maximumFractionDigits: 2 })} ${outToken}`
+                              : ''}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                  <div className="proposal-amount">
-                    <strong>
-                      {Number(ev.amount).toLocaleString('es-AR', { maximumFractionDigits: 2 })}{' '}
-                      <small>{ev.from_currency}</small>
-                    </strong>
-                    <span>{formatRelativeTime(p.created_at)}</span>
-                  </div>
-                  <div className="proposal-actions">
-                    <Link href={`/approve/${p.id}`} className="button-secondary">
-                      Revisar
+                    <div className="proposal-amount">
+                      <strong>
+                        {Number(ev.amount).toLocaleString('es-AR', { maximumFractionDigits: 2 })}{' '}
+                        <small>{ev.from_currency}</small>
+                      </strong>
+                      <span>{formatRelativeTime(p.created_at)}</span>
+                    </div>
+                    <div className="proposal-actions">
+                      <Link href={`/approve/${p.id}`} className="button-secondary">
+                        Revisar
+                      </Link>
+                      <button
+                        className="reject-button"
+                        disabled={busy === p.id}
+                        onClick={() => void decide(p.id, 'REJECT')}
+                      >
+                        Rechazar
+                      </button>
+                      <button
+                        className="approve-button"
+                        disabled={busy === p.id}
+                        onClick={() => void decide(p.id, 'APPROVE', activeRoute?.route_id)}
+                      >
+                        {busy === p.id ? '…' : 'Aprobar'}
+                      </button>
+                    </div>
+                    <Link
+                      href={`/audit/${p.id}`}
+                      className="audit-link"
+                      aria-label="Ver auditoría"
+                    >
+                      <Fingerprint size={17} />
                     </Link>
-                    <button
-                      className="reject-button"
-                      disabled={busy === p.id}
-                      onClick={() => void decide(p.id, 'REJECT')}
-                    >
-                      Rechazar
-                    </button>
-                    <button
-                      className="approve-button"
-                      disabled={busy === p.id}
-                      onClick={() => void decide(p.id, 'APPROVE')}
-                    >
-                      {busy === p.id ? '…' : 'Aprobar'}
-                    </button>
-                  </div>
-                  <Link
-                    href={`/audit/${p.id}`}
-                    className="audit-link"
-                    aria-label="Ver auditoría"
-                  >
-                    <Fingerprint size={17} />
-                  </Link>
-                </article>
+                  </article>
+                  <RouteComparison
+                    proposal={p}
+                    selectable
+                    selectedRouteId={activeRoute?.route_id}
+                    onSelectRoute={(route) =>
+                      setSelectedRoutes((prev) => ({ ...prev, [p.id]: route }))
+                    }
+                  />
+                </div>
               )
             })
           ) : (
@@ -215,30 +255,33 @@ export default function Proposals() {
               const ev = p.normalized_event
               const statusInfo = formatProposalStatus(p.status)
               return (
-                <article key={p.id} className="proposal-row">
-                  <TokenIcon ticker={ev.from_currency} chain={ev.from_chain} />
-                  <div className="proposal-info">
-                    <strong>
-                      {formatEventTitle(ev.event_type)} <span>· {ev.merchant_or_target}</span>
-                    </strong>
-                    <small>{p.human_explanation || p.rule_evaluation_reason}</small>
-                  </div>
-                  <div className="proposal-amount">
-                    <strong>
-                      {Number(ev.amount).toLocaleString('es-AR', { maximumFractionDigits: 2 })}{' '}
-                      <small>{ev.from_currency}</small>
-                    </strong>
-                    <span>{formatRelativeTime(p.created_at)}</span>
-                  </div>
-                  <span className={`status-pill ${statusInfo.tone}`}>{statusInfo.label}</span>
-                  <Link
-                    href={`/audit/${p.id}`}
-                    className="audit-link"
-                    aria-label="Ver auditoría"
-                  >
-                    <Fingerprint size={17} />
-                  </Link>
-                </article>
+                <div key={p.id} className="proposal-card-wrap">
+                  <article className="proposal-row">
+                    <TokenIcon ticker={ev.from_currency} chain={ev.from_chain} />
+                    <div className="proposal-info">
+                      <strong>
+                        {formatEventTitle(ev.event_type)} <span>· {ev.merchant_or_target}</span>
+                      </strong>
+                      <small>{p.human_explanation || p.rule_evaluation_reason}</small>
+                    </div>
+                    <div className="proposal-amount">
+                      <strong>
+                        {Number(ev.amount).toLocaleString('es-AR', { maximumFractionDigits: 2 })}{' '}
+                        <small>{ev.from_currency}</small>
+                      </strong>
+                      <span>{formatRelativeTime(p.created_at)}</span>
+                    </div>
+                    <span className={`status-pill ${statusInfo.tone}`}>{statusInfo.label}</span>
+                    <Link
+                      href={`/audit/${p.id}`}
+                      className="audit-link"
+                      aria-label="Ver auditoría"
+                    >
+                      <Fingerprint size={17} />
+                    </Link>
+                  </article>
+                  <RouteComparison proposal={p} />
+                </div>
               )
             })}
           </div>
