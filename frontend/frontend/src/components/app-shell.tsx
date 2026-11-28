@@ -27,6 +27,7 @@ import {
   saveSession,
 } from '@/lib/api'
 import type { ProposalResponse, SessionMeResponse } from '@/lib/types'
+import { AlertCenter } from './alert-center'
 
 export function TokenIcon({ ticker, chain }: { ticker: string; chain?: string }) {
   const safeTicker = (ticker || 'USDT').toLowerCase()
@@ -96,6 +97,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [connected, setConnected] = useState(false)
   const [pendingCount, setPendingCount] = useState<number>(0)
   const [latestProposalId, setLatestProposalId] = useState<string | null>(null)
+  const [userId, setUserId] = useState('')
 
   const isAuthPage = path === '/login' || path === '/register'
   const isMobileApprove = path.startsWith('/approve/')
@@ -128,6 +130,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       const cachedUser = getStoredUser()
       if (cachedUser?.id && active) {
+        setUserId(cachedUser.id)
         setHandle(cachedUser.belotag)
         setFullName(cachedUser.full_name || 'Cuenta personal')
         setReady(true)
@@ -141,6 +144,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         saveSession({ user: me.user, rules: me.rules, balances: me.balances })
         setHandle(me.user.belotag)
         setFullName(me.user.full_name || 'Cuenta personal')
+        setUserId(me.user.id)
 
         try {
           const list = await apiRequest<ProposalResponse[]>(
@@ -205,6 +209,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   ]
 
   function handleLogout() {
+    setUserId('')
     clearSession()
     router.replace('/login')
   }
@@ -319,6 +324,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
           )}
         </main>
+        <AlertCenter
+          userId={userId}
+          onUpdate={(count, latestId) => {
+            setPendingCount(count)
+            setLatestProposalId(latestId)
+          }}
+        />
         <nav className="bottom-nav" aria-label="Navegación móvil">
           {navigation.map(({ label, href, icon: Icon, matchPrefix }) => {
             const isSelected = matchPrefix ? path.startsWith(matchPrefix) : path === href

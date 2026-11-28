@@ -48,6 +48,16 @@ class Settings(BaseSettings):
     MOCK_MODE: bool = True
     DRY_RUN: bool = True
 
+    # UC10: external alerts. Only the account named in ALERT_BELOTAG is notified.
+    ALERT_BELOTAG: str = ""
+    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_CHAT_ID: str = ""
+    TELEGRAM_POLLING: bool = True
+    ALERT_WEBHOOK_URL: str = ""
+
+    # UC11: where proofs are kept (default backend/var/proofs).
+    PROOFS_DIR: str = ""
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

@@ -1,0 +1,20 @@
+.case-panel{border:1px solid #4a2a35;background:#1b141b;border-radius:15px;padding:13px;margin:0 0 14px;display:grid;gap:11px}
+.case-steps{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(3,1fr);gap:5px;counter-reset:step}
+.case-steps li{counter-increment:step;text-align:center;font-size:8px;font-weight:700;color:#77768a;border-top:3px solid #2c2b3a;padding-top:6px}
+.case-steps li:before{content:counter(step)". "}
+.case-steps li.done{color:#54d5a2;border-color:#2f8f6b}
+.case-steps li.failed{color:#ff9b9b;border-color:#8c3b47}
+.case-steps li.current{color:#e7c47d;border-color:#b58a3c}
+.case-next{margin:0;font-size:10px;font-weight:700;color:#eeeaf6;text-align:center}
+.case-checks{list-style:none;margin:0;padding:0;display:grid;gap:7px}
+.case-checks li{display:flex;gap:8px;align-items:flex-start;font-size:9px}
+.case-checks li.passed>svg{color:#54d5a2}
+.case-checks li.failed>svg{color:#ff8e95}
+.case-checks div{display:flex;flex-direction:column;gap:2px}
+.case-checks small{color:#9998a9;font-size:8px;line-height:1.5}
+.case-actions{display:flex;flex-wrap:wrap;gap:7px;justify-content:center;align-items:center}
+.case-actions:empty{display:none}
+.case-modal{max-height:calc(100vh - 40px);overflow-y:auto}
+.case-modal .auth-form{width:100%;text-align:left;margin-bottom:11px}
+.case-modal input[type=file]{padding:10px 12px}
+.case-modal>small{margin-bottom:0;line-height:1.5}

@@ -230,6 +230,27 @@ def get_user_by_belotag_or_email(
     return None
 
 
+def user_has_password(user_id: str) -> bool:
+    """Whether the account is protected by a password. Answers True if it cannot tell."""
+    client = get_supabase_client()
+
+    if client is not None:
+        try:
+            res = (
+                client.table("users")
+                .select("password_hash")
+                .eq("id", user_id)
+                .limit(1)
+                .execute()
+            )
+            return bool(res.data and res.data[0].get("password_hash"))
+        except Exception as exc:
+            mark_supabase_fallback(exc)
+            return True
+
+    return bool(memory_store.users.get(user_id, {}).get("password_hash"))
+
+
 def create_registered_user(
     belotag: str,
     email: str,
