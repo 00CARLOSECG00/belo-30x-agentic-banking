@@ -14,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from app.agents.event_normalizer import normalize_event
+from app.agents.event_normalizer import GROQ_CHAT_URL, normalize_event, strip_think_blocks
 from app.agents.explainer import generate_explanation
 from app.audit.logger import log_step
 from app.cases.router import approval_block_reason, build_case_router
@@ -49,6 +49,7 @@ from app.db.repositories import (
     user_has_password,
 )
 from app.db.session import get_supabase_last_error, is_memory_fallback
+from app.mcp_belo.client.price_client import BeloPriceClient
 from app.mcp_belo.exceptions import UnauthorizedExecutionError, UnsupportedRouteError
 from app.mcp_belo.schemas.models import RouteOption, RouteStep
 from app.mcp_belo.services.executor import ExecutorService
@@ -1442,6 +1443,137 @@ async def download_user_summary_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+class SupportChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=2000)
+    history: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+
+
+class SupportChatResponse(BaseModel):
+    reply: str
+
+
+@app.post("/api/support/chat", response_model=SupportChatResponse)
+async def support_chat(
+    payload: SupportChatRequest,
+    current_user: UserSessionInfo = Depends(get_current_user),
+) -> SupportChatResponse:
+    """Agentic Belo Support assistant backed by Groq with live user balances, rules, tickets, and FX rates."""
+    import httpx
+
+    balances = get_user_balances(current_user.id)
+    rules = get_user_rules(current_user.id)
+    proposals = list_user_proposals(current_user.id)
+
+    tickets: list[SupportTicket] = []
+    for prop in proposals:
+        ticket = get_support_ticket(prop.id)
+        if ticket is not None:
+            tickets.append(ticket)
+
+    price_client = BeloPriceClient()
+    rate_lines: list[str] = []
+    for pair in ("USDT/USD", "USDC/USD", "USDT/ARS", "ARGt/USDT", "USDT/COP", "COLt/USDT"):
+        try:
+            q = await price_client.get_price(pair)
+            rate_lines.append(f"- {pair}: mid={q.mid} (bid={q.bid}, ask={q.ask}, fuente={q.source})")
+        except Exception as exc:
+            logger.debug("Support chat rate lookup skipped for %s: %s", pair, exc)
+
+    assets_summary = ", ".join(
+        f"{a.balance} {a.ticker} ({a.chain}, ≈ ${a.usd_value} USD)" for a in balances.assets
+    ) or "sin activos"
+
+    tickets_summary = (
+        "\n".join(
+            f"- {t.ticket_id} | estado={t.status} | riesgo={t.risk_level} | SLA={t.sla_hours}h | {t.case_summary}"
+            for t in tickets[:10]
+        )
+        if tickets
+        else "Sin tickets de soporte abiertos."
+    )
+
+    system_prompt = (
+        "Eres el Asistente de Soporte de Belo 30x Agentic Banking. "
+        "Responde de forma clara y directa en español. Usa líneas cortas con viñetas simples ('• ') "
+        "cuando listes tasas o reglas, y evita bloques densos o sintaxis Markdown compleja. "
+        "Usa únicamente los datos reales del usuario proporcionados abajo; nunca inventes saldos, tasas, tickets ni ejecuciones.\n"
+        "IMPORTANTE: No puedes ejecutar pagos, swaps, bridges ni aprobar operaciones desde este chat. "
+        "Si el usuario pide realizar una operación financiera, indícale amablemente que use el "
+        "'Asistente de Operaciones' en la pantalla de Inicio / Eventos.\n\n"
+        f"Usuario: {current_user.full_name} ({current_user.belotag})\n"
+        f"Saldos actuales: Total ≈ ${balances.total_usd} USD (≈ {balances.total_ars} ARS, tasa ARS/USD={balances.ars_per_usd}). "
+        f"Detalle: {assets_summary}.\n"
+        f"Reglas activas:\n"
+        f"- Tope por transacción: ${rules.max_single_tx_usd} USD\n"
+        f"- Presupuesto mensual: ${rules.monthly_budget_usd} USD\n"
+        f"- Reserva mínima protegida: ${rules.min_reserve_balance_usd} USD\n"
+        f"- Auto-aprobar recurrentes hasta: ${rules.auto_approve_recurring_under_usd} USD\n"
+        f"- Multiplicador anomalías: {rules.anomaly_threshold_multiplier}x\n"
+        f"- Redes permitidas: {', '.join(rules.allowed_chains) or 'ninguna'}\n"
+        f"- Comercios confiables: {', '.join(rules.allowed_merchants) or 'ninguno'}\n\n"
+        f"Tickets de soporte del usuario:\n{tickets_summary}\n\n"
+        f"Tasas actuales (BeloPriceClient):\n" + ("\n".join(rate_lines) if rate_lines else "- No disponibles temporalmente.") + "\n\n"
+        "Cómo funciona el sistema Belo 30x:\n"
+        "- Reglas determinísticas: el motor de políticas evalúa cada evento antes de ejecutar; el agente IA nunca puede saltarse tus límites.\n"
+        "- Aprobación por Magic Link: para eventos autónomos pendientes o retenidos, se envía un enlace firmado temporal por EmailJS sin requerir contraseña.\n"
+        "- Validación de comprobantes por OCR: en operaciones retenidas (SUSPICIOUS_HOLD), el usuario adjunta una factura/recibo (imagen o PDF); "
+        "se extrae el texto (OCR.space para imágenes, pypdf para PDF) y el agente IA verifica monto (±2%) y comercio. Si coincide y el riesgo es revisable, "
+        "habilita la aprobación; si hay discrepancia o riesgo alto, escala automáticamente a Soporte Belo generando un ticket BELO-SUP-XXXXXX.\n"
+        "- Rutas multi-venue: el optimizador compara rutas en Curve, LayerZero, Morpho Vaults y Belo Direct mostrando tarifas, tiempo estimado y salida neta."
+    )
+
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    for item in payload.history[-10:]:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = str(item.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content[:2000]})
+    messages.append({"role": "user", "content": payload.message.strip()})
+
+    api_key = (settings.GROQ_API_KEY or "").strip()
+    if not api_key:
+        logger.warning("GROQ_API_KEY not configured for /api/support/chat")
+        return SupportChatResponse(
+            reply=(
+                f"Tu saldo total es de ${balances.total_usd} USD y tu tope por transacción es de "
+                f"${rules.max_single_tx_usd} USD. (El modelo Groq no está configurado en este entorno)."
+            )
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.post(
+                GROQ_CHAT_URL,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": settings.GROQ_MODEL,
+                    "temperature": 0.3,
+                    "messages": messages,
+                },
+            )
+            response.raise_for_status()
+            body = response.json()
+            raw_reply = body["choices"][0]["message"]["content"]
+            clean_reply = strip_think_blocks(raw_reply).strip()
+            return SupportChatResponse(
+                reply=clean_reply or "No recibí una respuesta del asistente. Intentá nuevamente."
+            )
+    except Exception as exc:
+        logger.warning("Groq support_chat failed for user %s: %s", current_user.id, exc)
+        return SupportChatResponse(
+            reply=(
+                "En este momento no pude conectar con el asistente de IA. "
+                f"Como referencia rápida, tu saldo total es de ${balances.total_usd} USD y tu tope "
+                f"por transacción es de ${rules.max_single_tx_usd} USD."
+            )
+        )
 
 
 # UC11: proof of support for held operations.

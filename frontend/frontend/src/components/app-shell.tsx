@@ -5,12 +5,10 @@ import { usePathname, useRouter } from 'next/navigation'
 import {
   Activity,
   Bell,
-  ChevronDown,
   CircleHelp,
   LayoutDashboard,
   LogOut,
   Menu,
-  Search,
   Settings2,
   ShieldCheck,
   X,
@@ -28,6 +26,7 @@ import {
 } from '@/lib/api'
 import type { ProposalResponse, SessionMeResponse } from '@/lib/types'
 import { AlertCenter } from './alert-center'
+import { SupportChatDrawer } from './SupportChatDrawer'
 
 export function TokenIcon({ ticker, chain }: { ticker: string; chain?: string }) {
   const safeTicker = (ticker || 'USDT').toLowerCase()
@@ -98,6 +97,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [pendingCount, setPendingCount] = useState<number>(0)
   const [latestProposalId, setLatestProposalId] = useState<string | null>(null)
   const [userId, setUserId] = useState('')
+  const [supportOpen, setSupportOpen] = useState(false)
 
   const isAuthPage = path === '/login' || path === '/register'
   const isMobileApprove = path.startsWith('/approve/') || path === '/magic-approve'
@@ -232,7 +232,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <strong>{handle || 'Verificando…'}</strong>
             <small>{fullName}</small>
           </div>
-          <ChevronDown size={15} />
         </div>
         <nav className="side-nav" aria-label="Navegación principal">
           {navigation.map(({ label, href, icon: Icon, count, matchPrefix }) => {
@@ -252,14 +251,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <span>{connected ? 'Conexión segura' : 'Sin conexión'}</span>
             <ShieldCheck size={15} />
           </div>
-          <Link href="/proposals" className="nav-item sidebar-button">
+          <button
+            type="button"
+            onClick={() => setSupportOpen(true)}
+            className="nav-item sidebar-button"
+          >
             <CircleHelp size={18} />
-            Ayuda y soporte
-          </Link>
-          <Link href="/rules" className="nav-item sidebar-button">
-            <Settings2 size={18} />
-            Configuración
-          </Link>
+            Soporte
+          </button>
           <button type="button" onClick={handleLogout} className="nav-item sidebar-button">
             <LogOut size={18} />
             Cerrar sesión
@@ -291,9 +290,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className={`live-pill ${connected ? '' : 'disconnected'}`}>
               <span /> {connected ? 'API conectada' : 'API sin conexión'}
             </div>
-            <Link href="/proposals" className="icon-button" aria-label="Buscar propuestas">
-              <Search size={18} />
-            </Link>
             <Link href="/proposals" className="icon-button notification" aria-label="Notificaciones">
               <Bell size={18} />
               {pendingCount > 0 && <i />}
@@ -331,6 +327,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             setLatestProposalId(latestId)
           }}
         />
+        <SupportChatDrawer open={supportOpen} onClose={() => setSupportOpen(false)} />
         <nav className="bottom-nav" aria-label="Navegación móvil">
           {navigation.map(({ label, href, icon: Icon, matchPrefix }) => {
             const isSelected = matchPrefix ? path.startsWith(matchPrefix) : path === href
