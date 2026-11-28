@@ -30,6 +30,7 @@ import {
   getRouteTimeLabel,
   RouteComparison,
 } from '@/components/route-comparison'
+import { SupportEscalation } from '@/components/support-escalation'
 
 export default function Approve() {
   const { proposal_id } = useParams<{ proposal_id: string }>()
@@ -238,6 +239,9 @@ export default function Approve() {
                 {error}
               </p>
             )}
+            <div className="support-flush">
+              <SupportEscalation proposal={proposal} />
+            </div>
             <div className="approval-safe">
               <LockKeyhole size={13} /> Tu aprobación está protegida con firma criptográfica.
             </div>

@@ -24,6 +24,7 @@ import {
   getRouteTimeLabel,
   RouteComparison,
 } from '@/components/route-comparison'
+import { SupportEscalation } from '@/components/support-escalation'
 
 export default function Proposals() {
   const router = useRouter()
@@ -281,6 +282,7 @@ export default function Proposals() {
                       setSelectedRoutes((prev) => ({ ...prev, [p.id]: route }))
                     }
                   />
+                  <SupportEscalation proposal={p} />
                 </div>
               )
             })
@@ -348,6 +350,7 @@ export default function Proposals() {
                     </Link>
                   </article>
                   <RouteComparison proposal={p} />
+                  <SupportEscalation proposal={p} />
                 </div>
               )
             })}

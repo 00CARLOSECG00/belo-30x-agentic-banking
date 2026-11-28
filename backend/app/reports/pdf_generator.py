@@ -22,6 +22,7 @@ _STAGE_LABELS: dict[str, str] = {
     "HUMAN_ROUTE_OVERRIDE": "Cambio manual de ruta",
     "HUMAN_DECISION": "Decision humana",
     "MCP_EXECUTED": "Ejecucion en Belo MCP",
+    "ESCALATED_TO_SUPPORT": "Escalado a Soporte Belo",
 }
 
 _STATUS_LABELS: dict[str, str] = {

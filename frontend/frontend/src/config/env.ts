@@ -17,6 +17,14 @@ export const config = {
     proposalDetail: env('NEXT_PUBLIC_API_PROPOSAL_DETAIL', '/api/proposals/{proposal_id}'),
     proposalDecide: env('NEXT_PUBLIC_API_PROPOSAL_DECIDE', '/api/proposals/{proposal_id}/decide'),
     proposalAudit: env('NEXT_PUBLIC_API_PROPOSAL_AUDIT', '/api/proposals/{proposal_id}/audit'),
+    proposalEscalate: env(
+      'NEXT_PUBLIC_API_PROPOSAL_ESCALATE',
+      '/api/proposals/{proposal_id}/escalate',
+    ),
+    proposalSupportTicket: env(
+      'NEXT_PUBLIC_API_PROPOSAL_SUPPORT_TICKET',
+      '/api/proposals/{proposal_id}/support-ticket',
+    ),
     proposalAuditPdf: env(
       'NEXT_PUBLIC_API_PROPOSAL_AUDIT_PDF',
       '/api/proposals/{proposal_id}/audit-pdf',
