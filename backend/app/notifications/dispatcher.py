@@ -13,7 +13,7 @@ NotificationPriority = Literal["LOW", "MEDIUM", "HIGH"]
 
 def build_magic_link(proposal_id: str) -> str:
     """Generate the mobile approval Magic Link URL for a proposal."""
-    base_url = settings.FRONTEND_URL.rstrip("/")
+    base_url = (settings.FRONTEND_BASE_URL or settings.FRONTEND_URL).rstrip("/")
     return f"{base_url}/approve/{proposal_id}"
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -17,9 +18,12 @@ from app.agents.explainer import generate_explanation
 from app.audit.logger import log_step
 from app.core.config import settings
 from app.core.security import (
+    MagicTokenError,
+    MagicTokenExpiredError,
     create_access_token,
     hash_password,
     verify_access_token,
+    verify_magic_link_token,
     verify_password,
 )
 from app.db.repositories import (
@@ -47,6 +51,10 @@ from app.mcp_belo.schemas.models import RouteOption, RouteStep
 from app.mcp_belo.services.executor import ExecutorService
 from app.mcp_belo.services.router import RoutingService
 from app.notifications.dispatcher import build_magic_link, dispatch_notification
+from app.notifications.email_service import (
+    send_magic_link_email,
+    should_send_magic_link_email,
+)
 from app.policy.approvals import create_validated_approval
 from app.policy.engine import OUTFLOW_EVENT_TYPES, PolicyContext, PolicyDecision, PolicyEngine
 from app.policy.fx import get_usd_rate
@@ -64,7 +72,13 @@ from app.schemas.auth import (
 )
 from app.schemas.balances import UserBalancesResponse
 from app.schemas.events import NormalizedEvent, RawEventInput
-from app.schemas.proposals import HumanDecisionRequest, ProposalCreate, ProposalResponse
+from app.schemas.proposals import (
+    HumanDecisionRequest,
+    MagicDecisionRequest,
+    MagicDecisionResponse,
+    ProposalCreate,
+    ProposalResponse,
+)
 from app.schemas.rules import UserRuleConfig
 from app.simulator.event_generator import build_scenario_event, list_scenarios
 
@@ -86,6 +100,7 @@ _cors_origins = list(
             "http://localhost:3000",
             "http://127.0.0.1:3000",
             settings.FRONTEND_URL.rstrip("/"),
+            settings.FRONTEND_BASE_URL.rstrip("/"),
         ]
     )
 )
@@ -413,18 +428,58 @@ async def _process_event_pipeline(raw_event: RawEventInput) -> ProcessEventRespo
         },
     )
 
-    # 7. Generate self-contained in-app notification + mobile Magic Link
+    # 7. Generate self-contained in-app notification + optional Email Magic Link (UC3)
     notification = dispatch_notification(proposal, rules)
+
+    email_delivery: Optional[dict[str, Any]] = None
+    if should_send_magic_link_email(proposal):
+        user_record = get_user_by_id(raw_event.user_id)
+        recipient_email = str(user_record.get("email") or "") if user_record else ""
+        recipient_name = str(user_record.get("full_name") or "") if user_record else ""
+        email_delivery = await asyncio.to_thread(
+            send_magic_link_email,
+            proposal,
+            recipient_email,
+            recipient_name,
+            decision.allocation_breakdown,
+        )
+        notification["email_magic_link"] = {
+            "triggered": True,
+            "sent": email_delivery["sent"],
+            "mode": email_delivery["mode"],
+            "recipient": email_delivery["recipient"],
+            "reason": email_delivery["reason"],
+        }
+    else:
+        notification["email_magic_link"] = {
+            "triggered": False,
+            "sent": False,
+            "mode": "in_app_only",
+            "recipient": "",
+            "reason": (
+                "Evento originado desde USER_PROMPT: aprobación únicamente in-app."
+                if normalized.source == "USER_PROMPT"
+                else f"No requiere correo en estado {proposal.status}."
+            ),
+        }
+
     log_step(
         proposal_id=proposal.id,
         user_id=raw_event.user_id,
         stage="NOTIFIED",
         actor="SYSTEM",
-        summary=f"Alerta in-app generada con Magic Link móvil ({notification['magic_link']}).",
+        summary=(
+            f"Alerta in-app generada + Magic Link por correo ({email_delivery['mode']}) "
+            f"para {email_delivery['recipient'] or 'consola'}."
+            if email_delivery is not None
+            else f"Alerta in-app generada con Magic Link móvil ({notification['magic_link']})."
+        ),
         metadata={
             "magic_link": notification["magic_link"],
             "priority": notification["priority"],
             "channel": notification["channel"],
+            "event_source": normalized.source,
+            "email_magic_link": notification["email_magic_link"],
         },
     )
 
@@ -653,26 +708,12 @@ async def fetch_user_proposals(user_id: str) -> list[ProposalResponse]:
     return list_user_proposals(user_id)
 
 
-@app.post("/api/proposals/{proposal_id}/decide", response_model=ProposalResponse)
-async def decide_proposal(
-    proposal_id: str,
+async def _execute_human_decision(
+    proposal: ProposalResponse,
     decision_req: HumanDecisionRequest,
 ) -> ProposalResponse:
-    """Record a human APPROVE or REJECT decision and execute via mcp_belo if approved."""
-    proposal = get_proposal(proposal_id)
-    if proposal is None:
-        raise HTTPException(
-            status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
-        )
-
-    if proposal.status not in {"PENDING_APPROVAL", "SUSPICIOUS_HOLD"}:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"La propuesta '{proposal_id}' no puede decidirse en estado "
-                f"'{proposal.status}'."
-            ),
-        )
+    """Shared UC3 -> UC9 human decision and execution pipeline."""
+    proposal_id = proposal.id
 
     if decision_req.decision == "REJECT":
         log_step(
@@ -772,7 +813,7 @@ async def decide_proposal(
         },
     )
 
-    # APPROVE -> sign ValidatedApproval and execute via mcp_belo ExecutorService
+    # APPROVE -> sign ValidatedApproval and execute via mcp_belo ExecutorService (UC9)
     approval = create_validated_approval(
         proposal_id=proposal.id,
         approved_by="HUMAN_APPROVED",
@@ -815,6 +856,127 @@ async def decide_proposal(
         metadata=receipt.model_dump(mode="json"),
     )
     return updated
+
+
+def _already_decided_message(status: str) -> str:
+    """Return a user-friendly Spanish idempotency message for non-pending proposals."""
+    messages = {
+        "EXECUTED": "Esta operación ya fue aprobada y ejecutada previamente.",
+        "HUMAN_APPROVED": "Esta operación ya fue aprobada previamente.",
+        "AUTO_APPROVED": "Esta operación ya fue auto-aprobada por tus reglas.",
+        "REJECTED": "Esta operación ya fue rechazada previamente.",
+        "BLOCKED_RULE": "Esta operación fue bloqueada por tus reglas de seguridad.",
+        "FAILED": "Esta operación ya fue procesada pero falló durante su ejecución.",
+    }
+    return messages.get(
+        status,
+        f"Esta operación ya no se encuentra pendiente (estado actual: {status}).",
+    )
+
+
+@app.post("/api/proposals/magic-decision", response_model=MagicDecisionResponse)
+async def decide_proposal_via_magic_link(
+    payload: MagicDecisionRequest,
+) -> MagicDecisionResponse:
+    """Validate a signed email Magic Link JWT (no browser session required) and apply UC3/UC9."""
+    try:
+        claims = verify_magic_link_token(payload.token)
+    except MagicTokenExpiredError as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except MagicTokenError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    proposal_id = str(claims["proposal_id"])
+    token_user_id = str(claims["user_id"])
+    token_action = str(claims["action"]).lower()
+
+    requested_action = (
+        payload.decision.strip().lower() if payload.decision else token_action
+    )
+    if requested_action not in {"approve", "reject"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Decisión inválida. Debe ser 'approve' o 'reject'.",
+        )
+    if token_action in {"approve", "reject"} and requested_action != token_action:
+        raise HTTPException(
+            status_code=403,
+            detail="El enlace mágico no corresponde a la acción solicitada.",
+        )
+
+    normalized_decision = "APPROVE" if requested_action == "approve" else "REJECT"
+
+    proposal = get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(
+            status_code=404,
+            detail="La propuesta asociada a este enlace mágico no fue encontrada.",
+        )
+
+    if proposal.user_id != token_user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="El enlace mágico no pertenece al titular de esta propuesta.",
+        )
+
+    # Idempotency: if already decided or no longer pending, return current state cleanly
+    if proposal.status != "PENDING_APPROVAL":
+        return MagicDecisionResponse(
+            status="ALREADY_DECIDED",
+            already_decided=True,
+            decision=normalized_decision,
+            message=_already_decided_message(proposal.status),
+            proposal=proposal,
+        )
+
+    updated = await _execute_human_decision(
+        proposal=proposal,
+        decision_req=HumanDecisionRequest(
+            decision=normalized_decision,
+            decided_via="EMAIL_MAGIC_LINK",
+        ),
+    )
+
+    if normalized_decision == "APPROVE":
+        return MagicDecisionResponse(
+            status="EXECUTED",
+            already_decided=False,
+            decision="APPROVE",
+            message="Operación aprobada y ejecutada exitosamente mediante Magic Link.",
+            proposal=updated,
+        )
+
+    return MagicDecisionResponse(
+        status="REJECTED",
+        already_decided=False,
+        decision="REJECT",
+        message="Operación rechazada correctamente mediante Magic Link. No se movieron fondos.",
+        proposal=updated,
+    )
+
+
+@app.post("/api/proposals/{proposal_id}/decide", response_model=ProposalResponse)
+async def decide_proposal(
+    proposal_id: str,
+    decision_req: HumanDecisionRequest,
+) -> ProposalResponse:
+    """Record a human APPROVE or REJECT decision and execute via mcp_belo if approved."""
+    proposal = get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(
+            status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
+        )
+
+    if proposal.status not in {"PENDING_APPROVAL", "SUSPICIOUS_HOLD"}:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"La propuesta '{proposal_id}' no puede decidirse en estado "
+                f"'{proposal.status}'."
+            ),
+        )
+
+    return await _execute_human_decision(proposal, decision_req)
 
 
 @app.get("/api/proposals/{proposal_id}/audit", response_model=list[AuditStepEntry])
