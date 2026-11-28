@@ -1,0 +1,607 @@
+"""FastAPI application entrypoint for Belo 30x Agentic Banking."""
+
+from __future__ import annotations
+
+import logging
+from decimal import Decimal
+from typing import Any, Optional
+
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+
+from app.agents.event_normalizer import normalize_event
+from app.agents.explainer import generate_explanation
+from app.audit.logger import log_step
+from app.core.config import settings
+from app.core.security import (
+    create_access_token,
+    hash_password,
+    verify_access_token,
+    verify_password,
+)
+from app.db.repositories import (
+    UserAlreadyExistsError,
+    create_or_get_user,
+    create_proposal,
+    create_registered_user,
+    get_proposal,
+    get_proposal_audit_logs,
+    get_user_by_belotag_or_email,
+    get_user_by_id,
+    get_user_rules,
+    list_user_proposals,
+    sanitize_user,
+    update_proposal_status,
+    upsert_user_rules,
+)
+from app.db.session import is_memory_fallback
+from app.mcp_belo.exceptions import UnauthorizedExecutionError, UnsupportedRouteError
+from app.mcp_belo.schemas.models import RouteOption, RouteStep
+from app.mcp_belo.services.executor import ExecutorService
+from app.mcp_belo.services.router import RoutingService
+from app.notifications.dispatcher import build_magic_link, dispatch_notification
+from app.policy.approvals import create_validated_approval
+from app.policy.engine import PolicyDecision, PolicyEngine
+from app.schemas.audit import AuditStepEntry
+from app.schemas.auth import (
+    AuthResponse,
+    LoginRequest,
+    RegisterRequest,
+    SessionMeResponse,
+    UserSessionInfo,
+)
+from app.schemas.events import NormalizedEvent, RawEventInput
+from app.schemas.proposals import HumanDecisionRequest, ProposalCreate, ProposalResponse
+from app.schemas.rules import UserRuleConfig
+from app.simulator.event_generator import build_scenario_event, list_scenarios
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+app = FastAPI(
+    title="Belo 30x Agentic Banking API",
+    description=(
+        "Backend agéntico con motor de políticas 100% determinístico, ruteo Curve/LayerZero/Morpho "
+        "y aprobaciones web + Magic Links móviles."
+    ),
+    version="1.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+routing_service = RoutingService()
+executor_service = ExecutorService(dry_run=settings.DRY_RUN, mock_mode=settings.MOCK_MODE)
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> UserSessionInfo:
+    """Validate Bearer session token and return the sanitized active user."""
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=401,
+            detail="Autenticación requerida. Envía el header Authorization: Bearer <token>.",
+        )
+
+    try:
+        claims = verify_access_token(credentials.credentials)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    user = get_user_by_id(str(claims["sub"]))
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="La sesión ya no es válida porque el usuario no existe.",
+        )
+    return UserSessionInfo.model_validate(sanitize_user(user))
+
+
+class UserOnboardRequest(BaseModel):
+    """Payload to create or retrieve a user by $belotag."""
+
+    belotag: str = Field(..., min_length=2, description="Ej: $carlos o carlos")
+    full_name: str = Field(default="")
+    email: str = Field(default="")
+
+
+class UserOnboardResponse(BaseModel):
+    user: dict[str, Any]
+    rules: UserRuleConfig
+
+
+class ProcessEventResponse(BaseModel):
+    proposal: ProposalResponse
+    notification: dict[str, Any]
+    allocation_breakdown: Optional[dict[str, str]] = None
+
+
+def _build_direct_fallback_route(event: NormalizedEvent) -> RouteOption:
+    """Construct a direct Belo custodial transfer route when no multi-venue swap is needed."""
+    return RouteOption(
+        route_id=f"belo_direct_{event.from_currency.lower()}_{event.from_chain}",
+        description=(
+            f"Transferencia directa de {event.amount} {event.from_currency} "
+            f"hacia {event.merchant_or_target} en {event.from_chain}"
+        ),
+        steps=[
+            RouteStep(
+                step_type="DIRECT_TRANSFER",
+                protocol="Belo App Liquidity",
+                chain=event.from_chain,
+                from_token=event.from_currency,
+                to_token=event.to_currency,
+                estimated_fee_usd=Decimal("0.00"),
+                details={
+                    "merchant_or_target": event.merchant_or_target,
+                    "destination_chain": event.to_chain,
+                    "category": event.category,
+                },
+            )
+        ],
+        total_cost_pct=Decimal("0.0000"),
+        estimated_output=event.amount,
+        is_recommended=True,
+    )
+
+
+async def _compute_routes_for_event(
+    event: NormalizedEvent,
+    rules: UserRuleConfig,
+) -> tuple[Optional[RouteOption], list[RouteOption]]:
+    """Compute recommended and alternative routes using mcp_belo RoutingService."""
+    try:
+        # For incoming funds with allocation enabled, quote the investment slice into Morpho Vault.
+        if event.event_type == "INCOME_RECEIVED" and rules.income_allocation.enabled:
+            inv_amount = (
+                event.amount * rules.income_allocation.investment_pct / Decimal("100")
+            ).quantize(Decimal("0.01"))
+            if inv_amount > Decimal("0"):
+                routes = await routing_service.find_routes(
+                    from_token=event.from_currency,
+                    to_token="ARGt",
+                    amount=inv_amount,
+                    source_chain="arbitrum",
+                    destination_chain="arbitrum",
+                    include_vault_deposit=True,
+                )
+                recommended = next((r for r in routes if r.is_recommended), routes[0])
+                alternatives = [r for r in routes if r.route_id != recommended.route_id]
+                return recommended, alternatives
+
+        # Multi-asset or cross-chain routes evaluated by mcp_belo RoutingService
+        if (
+            event.from_currency.upper() != event.to_currency.upper()
+            or event.from_chain.lower() != event.to_chain.lower()
+        ):
+            routes = await routing_service.find_routes(
+                from_token=event.from_currency,
+                to_token=event.to_currency,
+                amount=event.amount,
+                source_chain=event.from_chain,
+                destination_chain=event.to_chain,
+                include_vault_deposit=(event.event_type == "INVESTMENT"),
+            )
+            recommended = next((r for r in routes if r.is_recommended), routes[0])
+            alternatives = [r for r in routes if r.route_id != recommended.route_id]
+            return recommended, alternatives
+    except UnsupportedRouteError as exc:
+        logger.info("Ruta multi-venue no aplicable (%s); usando ruta directa Belo.", exc)
+    except Exception as exc:
+        logger.warning("Error consultando RoutingService (%s); usando ruta directa Belo.", exc)
+
+    return _build_direct_fallback_route(event), []
+
+
+async def _process_event_pipeline(raw_event: RawEventInput) -> ProcessEventResponse:
+    """Full end-to-end agentic pipeline: normalize -> route -> policy -> explain -> persist -> auto-execute."""
+    rules = get_user_rules(raw_event.user_id)
+
+    # 1. Normalize with Groq (with heuristic fallback)
+    normalized = await normalize_event(raw_event)
+
+    # 2. Compute optimal routes via mcp_belo
+    recommended_route, alternative_routes = await _compute_routes_for_event(normalized, rules)
+
+    # 3. Deterministic policy evaluation (NEVER delegated to LLM)
+    decision: PolicyDecision = PolicyEngine.evaluate(normalized, rules)
+
+    # 4. Human-friendly Spanish explanation
+    explanation = await generate_explanation(
+        event=normalized,
+        recommended_route=recommended_route,
+        status=decision.status,
+        policy_reason=decision.reason,
+    )
+
+    # 5. Persist proposal
+    proposal = create_proposal(
+        ProposalCreate(
+            user_id=raw_event.user_id,
+            normalized_event=normalized,
+            selected_route=recommended_route,
+            alternative_routes=alternative_routes,
+            status=decision.status,
+            approval_mode=decision.approval_mode,
+            human_explanation=explanation,
+            rule_evaluation_reason=decision.reason,
+        )
+    )
+
+    # 6. Write immutable audit trail
+    log_step(
+        proposal_id=proposal.id,
+        user_id=raw_event.user_id,
+        stage="EVENT_CAPTURED",
+        actor="SYSTEM",
+        summary=f"Evento capturado desde {raw_event.source}.",
+        metadata={"source": raw_event.source, "raw_payload": raw_event.raw_payload},
+    )
+    log_step(
+        proposal_id=proposal.id,
+        user_id=raw_event.user_id,
+        stage="LLM_NORMALIZED",
+        actor="LLM_AGENT",
+        summary=(
+            f"Normalizado como {normalized.event_type}: {normalized.amount} "
+            f"{normalized.from_currency} -> {normalized.to_currency} ({normalized.merchant_or_target})."
+        ),
+        metadata=normalized.model_dump(mode="json"),
+    )
+    if recommended_route is not None:
+        log_step(
+            proposal_id=proposal.id,
+            user_id=raw_event.user_id,
+            stage="ROUTE_OPTIMIZED",
+            actor="BELO_MCP",
+            summary=(
+                f"Ruta recomendada: {recommended_route.route_id} "
+                f"(costo {recommended_route.total_cost_pct}%)."
+            ),
+            metadata={
+                "recommended_route_id": recommended_route.route_id,
+                "alternative_count": len(alternative_routes),
+                "total_cost_pct": str(recommended_route.total_cost_pct),
+            },
+        )
+    log_step(
+        proposal_id=proposal.id,
+        user_id=raw_event.user_id,
+        stage="RULE_EVALUATED",
+        actor="POLICY_ENGINE",
+        summary=f"Decisión determinística: {decision.status}. {decision.reason}",
+        metadata={
+            "status": decision.status,
+            "approval_mode": decision.approval_mode,
+            "allocation_breakdown": decision.allocation_breakdown,
+        },
+    )
+
+    # 7. Generate self-contained in-app notification + mobile Magic Link
+    notification = dispatch_notification(proposal, rules)
+    log_step(
+        proposal_id=proposal.id,
+        user_id=raw_event.user_id,
+        stage="NOTIFIED",
+        actor="SYSTEM",
+        summary=f"Alerta in-app generada con Magic Link móvil ({notification['magic_link']}).",
+        metadata={
+            "magic_link": notification["magic_link"],
+            "priority": notification["priority"],
+            "channel": notification["channel"],
+        },
+    )
+
+    # 8. Immediate execution if AUTO_APPROVED by deterministic policy
+    if decision.status == "AUTO_APPROVED":
+        approval = create_validated_approval(
+            proposal_id=proposal.id,
+            approved_by="AUTO_RULE",
+        )
+        route_to_execute = recommended_route or _build_direct_fallback_route(normalized)
+        receipt = await executor_service.execute_route(
+            proposal_id=proposal.id,
+            route=route_to_execute,
+            amount=normalized.amount,
+            approval=approval,
+        )
+        proposal = update_proposal_status(
+            proposal_id=proposal.id,
+            status="EXECUTED",
+            approval_mode="AUTO_RULE",
+            signature=approval.signature_hash,
+            receipt=receipt,
+        )
+        log_step(
+            proposal_id=proposal.id,
+            user_id=raw_event.user_id,
+            stage="MCP_EXECUTED",
+            actor="BELO_MCP",
+            summary=(
+                f"Ejecución automática completada ({receipt.status}). "
+                f"Tx hashes: {', '.join(receipt.tx_hashes)}."
+            ),
+            metadata=receipt.model_dump(mode="json"),
+        )
+        notification = dispatch_notification(proposal, rules)
+
+    return ProcessEventResponse(
+        proposal=proposal,
+        notification=notification,
+        allocation_breakdown=decision.allocation_breakdown,
+    )
+
+
+@app.get("/health")
+async def health_check() -> dict[str, Any]:
+    """Liveness and runtime configuration summary."""
+    return {
+        "status": "ok",
+        "service": "belo-30x-agentic-banking",
+        "persistence": "memory_fallback" if is_memory_fallback() else "supabase",
+        "groq_model": settings.GROQ_MODEL,
+        "dry_run": settings.DRY_RUN,
+        "mock_mode": settings.MOCK_MODE,
+        "scenarios": list_scenarios(),
+    }
+
+
+@app.post("/api/auth/register", response_model=AuthResponse, status_code=201)
+async def register_user(payload: RegisterRequest) -> AuthResponse:
+    """Register a new user with hashed password/PIN and return a signed bearer token."""
+    try:
+        password_hash = hash_password(payload.password)
+        user = create_registered_user(
+            belotag=payload.belotag,
+            email=payload.email,
+            password_hash=password_hash,
+            full_name=payload.full_name,
+        )
+        user_info = UserSessionInfo.model_validate(sanitize_user(user))
+        rules = get_user_rules(user_info.id)
+        access_token = create_access_token(user_id=user_info.id, belotag=user_info.belotag)
+        return AuthResponse(
+            access_token=access_token,
+            user=user_info,
+            rules=rules,
+        )
+    except UserAlreadyExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Error durante el registro de usuario")
+        raise HTTPException(
+            status_code=500, detail=f"No se pudo completar el registro: {exc}"
+        ) from exc
+
+
+@app.post("/api/auth/login", response_model=AuthResponse)
+async def login_user(payload: LoginRequest) -> AuthResponse:
+    """Authenticate by $belotag or email and return a signed bearer session token."""
+    identifier = (payload.identifier or "").strip()
+    user_record = get_user_by_belotag_or_email(identifier, include_password_hash=True)
+    stored_hash = str(user_record.get("password_hash") or "") if user_record else ""
+
+    if user_record is None or not stored_hash or not verify_password(payload.password, stored_hash):
+        raise HTTPException(
+            status_code=401,
+            detail="Credenciales inválidas. Verifica tu $belotag/correo y contraseña o PIN.",
+        )
+
+    user_info = UserSessionInfo.model_validate(sanitize_user(user_record))
+    rules = get_user_rules(user_info.id)
+    access_token = create_access_token(user_id=user_info.id, belotag=user_info.belotag)
+    return AuthResponse(
+        access_token=access_token,
+        user=user_info,
+        rules=rules,
+    )
+
+
+@app.get("/api/auth/me", response_model=SessionMeResponse)
+async def fetch_current_session(
+    current_user: UserSessionInfo = Depends(get_current_user),
+) -> SessionMeResponse:
+    """Return the authenticated user's profile and rules from the Bearer token."""
+    rules = get_user_rules(current_user.id)
+    return SessionMeResponse(user=current_user, rules=rules)
+
+
+@app.post("/api/users/onboard", response_model=UserOnboardResponse)
+async def onboard_user(payload: UserOnboardRequest) -> UserOnboardResponse:
+    """Create or retrieve a user by $belotag and return their profile + deterministic rules."""
+    try:
+        user = create_or_get_user(
+            belotag=payload.belotag,
+            full_name=payload.full_name,
+            email=payload.email,
+        )
+        rules = get_user_rules(str(user["id"]))
+        return UserOnboardResponse(user=user, rules=rules)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Error durante onboarding de usuario")
+        raise HTTPException(
+            status_code=500, detail=f"No se pudo completar el onboarding: {exc}"
+        ) from exc
+
+
+@app.get("/api/users/{user_id}/rules", response_model=UserRuleConfig)
+async def fetch_user_rules(user_id: str) -> UserRuleConfig:
+    """Get deterministic financial rules for a user."""
+    return get_user_rules(user_id)
+
+
+@app.put("/api/users/{user_id}/rules", response_model=UserRuleConfig)
+async def update_user_rules(user_id: str, rules: UserRuleConfig) -> UserRuleConfig:
+    """Update deterministic financial rules for a user."""
+    alloc = rules.income_allocation
+    total_pct = alloc.liquidity_pct + alloc.savings_pct + alloc.investment_pct
+    if alloc.enabled and total_pct != Decimal("100"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "La distribución de ingresos debe sumar exactamente 100% "
+                f"(actual: {total_pct}%)."
+            ),
+        )
+    return upsert_user_rules(user_id, rules)
+
+
+@app.post("/api/events/process", response_model=ProcessEventResponse)
+async def process_event(raw_event: RawEventInput) -> ProcessEventResponse:
+    """Normalize, route, evaluate deterministically, explain, audit, and optionally auto-execute."""
+    try:
+        return await _process_event_pipeline(raw_event)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Error procesando evento financiero")
+        raise HTTPException(
+            status_code=500, detail=f"Error al procesar el evento financiero: {exc}"
+        ) from exc
+
+
+@app.post("/api/events/simulate/{scenario_name}", response_model=ProcessEventResponse)
+async def simulate_event(
+    scenario_name: str,
+    user_id: str = Query(..., min_length=1, description="ID del usuario obtenido en /api/users/onboard"),
+) -> ProcessEventResponse:
+    """Trigger one of the 4 pre-configured demo scenarios."""
+    try:
+        raw_event = build_scenario_event(scenario_name=scenario_name, user_id=user_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return await _process_event_pipeline(raw_event)
+
+
+@app.get("/api/proposals/{proposal_id}")
+async def fetch_proposal(proposal_id: str) -> dict[str, Any]:
+    """Return a proposal along with its mobile Magic Link for web/mobile approval views."""
+    proposal = get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(
+            status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
+        )
+    data = proposal.model_dump(mode="json")
+    data["magic_link"] = build_magic_link(proposal.id)
+    return data
+
+
+@app.get("/api/users/{user_id}/proposals", response_model=list[ProposalResponse])
+async def fetch_user_proposals(user_id: str) -> list[ProposalResponse]:
+    """List all proposals for a user ordered from newest to oldest."""
+    return list_user_proposals(user_id)
+
+
+@app.post("/api/proposals/{proposal_id}/decide", response_model=ProposalResponse)
+async def decide_proposal(
+    proposal_id: str,
+    decision_req: HumanDecisionRequest,
+) -> ProposalResponse:
+    """Record a human APPROVE or REJECT decision and execute via mcp_belo if approved."""
+    proposal = get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(
+            status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
+        )
+
+    if proposal.status not in {"PENDING_APPROVAL", "SUSPICIOUS_HOLD"}:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"La propuesta '{proposal_id}' no puede decidirse en estado "
+                f"'{proposal.status}'."
+            ),
+        )
+
+    log_step(
+        proposal_id=proposal.id,
+        user_id=proposal.user_id,
+        stage="HUMAN_DECISION",
+        actor="HUMAN",
+        summary=(
+            f"Usuario decidió {decision_req.decision} vía {decision_req.decided_via}."
+            + (f" Comentario: {decision_req.user_comment}" if decision_req.user_comment else "")
+        ),
+        metadata=decision_req.model_dump(mode="json"),
+    )
+
+    if decision_req.decision == "REJECT":
+        return update_proposal_status(
+            proposal_id=proposal.id,
+            status="REJECTED",
+        )
+
+    # APPROVE -> sign ValidatedApproval and execute via mcp_belo ExecutorService
+    approval = create_validated_approval(
+        proposal_id=proposal.id,
+        approved_by="HUMAN_APPROVED",
+    )
+    route_to_execute = proposal.selected_route or _build_direct_fallback_route(
+        proposal.normalized_event
+    )
+
+    try:
+        receipt = await executor_service.execute_route(
+            proposal_id=proposal.id,
+            route=route_to_execute,
+            amount=proposal.normalized_event.amount,
+            approval=approval,
+        )
+    except UnauthorizedExecutionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Error ejecutando propuesta aprobada")
+        update_proposal_status(proposal_id=proposal.id, status="FAILED")
+        raise HTTPException(
+            status_code=500, detail=f"Error al ejecutar la propuesta en Belo MCP: {exc}"
+        ) from exc
+
+    updated = update_proposal_status(
+        proposal_id=proposal.id,
+        status="EXECUTED",
+        approval_mode="HUMAN_APPROVED",
+        signature=approval.signature_hash,
+        receipt=receipt,
+    )
+    log_step(
+        proposal_id=proposal.id,
+        user_id=proposal.user_id,
+        stage="MCP_EXECUTED",
+        actor="BELO_MCP",
+        summary=(
+            f"Propuesta ejecutada tras aprobación humana ({receipt.status}). "
+            f"Tx hashes: {', '.join(receipt.tx_hashes)}."
+        ),
+        metadata=receipt.model_dump(mode="json"),
+    )
+    return updated
+
+
+@app.get("/api/proposals/{proposal_id}/audit", response_model=list[AuditStepEntry])
+async def fetch_proposal_audit(proposal_id: str) -> list[AuditStepEntry]:
+    """Return the complete chronological audit trail for a proposal."""
+    proposal = get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(
+            status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
+        )
+    return get_proposal_audit_logs(proposal_id)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)

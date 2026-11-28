@@ -1,0 +1,49 @@
+"""Application configuration loaded from environment variables and .env files."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from dotenv import load_dotenv
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_BACKEND_DIR = Path(__file__).resolve().parents[2]
+_ENV_FILE = _BACKEND_DIR / ".env"
+
+# Load backend/.env early so both pydantic-settings and os.getenv consumers (e.g. mcp_belo) see it.
+if _ENV_FILE.exists():
+    load_dotenv(_ENV_FILE, override=False)
+else:
+    load_dotenv(override=False)
+
+
+class Settings(BaseSettings):
+    """Centralized backend settings."""
+
+    model_config = SettingsConfigDict(
+        env_file=str(_ENV_FILE),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    SUPABASE_URL: str = ""
+    SUPABASE_KEY: str = ""
+
+    GROQ_API_KEY: str = ""
+    GROQ_MODEL: str = "qwen/qwen3.8-27b"
+
+    FRONTEND_URL: str = "http://localhost:3000"
+    APP_SECRET_KEY: str = "belo-30x-dev-secret-change-in-production"
+
+    MOCK_MODE: bool = True
+    DRY_RUN: bool = True
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached singleton Settings instance."""
+    return Settings()
+
+
+settings: Settings = get_settings()
