@@ -266,6 +266,10 @@ def create_registered_user(
         try:
             inserted = client.table("users").insert(payload).execute()
             saved = inserted.data[0] if inserted.data else payload
+            # Mirror in memory_store so active sessions never break if a secondary table falls back
+            memory_store.users[str(saved["id"])] = dict(saved)
+            memory_store.users_by_belotag[normalized_tag.lower()] = str(saved["id"])
+            memory_store.users_by_email[normalized_email] = str(saved["id"])
             upsert_user_rules(str(saved["id"]), UserRuleConfig())
             return sanitize_user(saved)
         except Exception as exc:
@@ -314,16 +318,36 @@ def upsert_user_rules(user_id: str, rules: UserRuleConfig) -> UserRuleConfig:
     client = get_supabase_client()
 
     if client is not None:
+        now_iso = _utc_now().isoformat()
         try:
             payload = {
                 "user_id": user_id,
                 "rules_config": serialized,
-                "updated_at": _utc_now().isoformat(),
+                "updated_at": now_iso,
             }
             client.table("user_rules").upsert(payload, on_conflict="user_id").execute()
             memory_store.user_rules[user_id] = serialized
             return rules
         except Exception as exc:
+            err_str = str(exc)
+            if "rules_config" in err_str or "PGRST204" in err_str:
+                try:
+                    alt_payload = {
+                        "user_id": user_id,
+                        "config": serialized,
+                        "updated_at": now_iso,
+                    }
+                    client.table("user_rules").upsert(alt_payload, on_conflict="user_id").execute()
+                    memory_store.user_rules[user_id] = serialized
+                    return rules
+                except Exception as alt_exc:
+                    logger.warning(
+                        "Tabla user_rules en Supabase no tiene columna rules_config/config (%s); "
+                        "guardando reglas en memoria sin desactivar Supabase para las demás tablas.",
+                        alt_exc,
+                    )
+                    memory_store.user_rules[user_id] = serialized
+                    return rules
             mark_supabase_fallback(exc)
 
     memory_store.user_rules[user_id] = serialized
@@ -466,6 +490,15 @@ def append_audit_log(entry: AuditStepEntry) -> AuditStepEntry:
             memory_store.audit_logs.setdefault(entry.proposal_id, []).append(serialized)
             return entry
         except Exception as exc:
+            if '"action"' in str(exc) or "23502" in str(exc):
+                try:
+                    client.table("audit_logs").insert({**row, "action": entry.stage}).execute()
+                    memory_store.audit_logs.setdefault(entry.proposal_id, []).append(serialized)
+                    return entry
+                except Exception as alt_exc:
+                    logger.warning("No se pudo guardar audit_log en Supabase (%s).", alt_exc)
+                    memory_store.audit_logs.setdefault(entry.proposal_id, []).append(serialized)
+                    return entry
             mark_supabase_fallback(exc)
 
     memory_store.audit_logs.setdefault(entry.proposal_id, []).append(serialized)
@@ -581,7 +614,15 @@ def _persist_balance_row(user_id: str, ticker: str, chain: str, balance: Decimal
                 payload, on_conflict="user_id,ticker,chain"
             ).execute()
         except Exception as exc:
-            mark_supabase_fallback(exc)
+            err_str = str(exc)
+            if "PGRST204" in err_str or "column" in err_str.lower():
+                logger.warning(
+                    "Tabla user_balances en Supabase tiene un esquema distinto (%s); "
+                    "manteniendo balances en memoria sin desactivar Supabase.",
+                    exc,
+                )
+            else:
+                mark_supabase_fallback(exc)
 
     rows = memory_store.user_balances.setdefault(user_id, [])
     for row in rows:
@@ -629,6 +670,8 @@ def get_user_balances(user_id: str) -> UserBalancesResponse:
             if res.data:
                 memory_store.user_balances[user_id] = list(res.data)
                 return _rows_to_balances_response(user_id, list(res.data))
+            if user_id in memory_store.user_balances and memory_store.user_balances[user_id]:
+                return _rows_to_balances_response(user_id, memory_store.user_balances[user_id])
             return initialize_user_balances(user_id)
         except Exception as exc:
             mark_supabase_fallback(exc)

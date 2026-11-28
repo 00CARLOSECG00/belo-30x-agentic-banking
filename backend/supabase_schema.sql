@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS public.user_rules (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE public.user_rules ADD COLUMN IF NOT EXISTS rules_config jsonb;
+ALTER TABLE public.user_rules ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+
 -- 3. Balances reales por usuario y activo/red
 CREATE TABLE IF NOT EXISTS public.user_balances (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -41,6 +44,11 @@ CREATE TABLE IF NOT EXISTS public.user_balances (
     updated_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (user_id, ticker, chain)
 );
+
+ALTER TABLE public.user_balances ADD COLUMN IF NOT EXISTS ticker text;
+ALTER TABLE public.user_balances ADD COLUMN IF NOT EXISTS chain text;
+ALTER TABLE public.user_balances ADD COLUMN IF NOT EXISTS balance numeric(20, 6) NOT NULL DEFAULT 0;
+ALTER TABLE public.user_balances ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 
 CREATE INDEX IF NOT EXISTS idx_user_balances_user_id ON public.user_balances (user_id);
 

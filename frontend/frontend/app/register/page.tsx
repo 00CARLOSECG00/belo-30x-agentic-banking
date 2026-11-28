@@ -31,8 +31,19 @@ export default function Register() {
           belotag: normalizedBelotag,
         }),
       })
-      saveSession(result)
-      router.push('/')
+      if (result.access_token && result.user) {
+        saveSession(result)
+      } else {
+        const loginResult = await apiRequest<AuthResponse>(config.endpoints.authLogin, {
+          method: 'POST',
+          body: JSON.stringify({
+            identifier: form.email.trim() || normalizedBelotag,
+            password: form.password,
+          }),
+        })
+        saveSession(loginResult)
+      }
+      router.replace('/')
     } catch (e) {
       setError(e instanceof Error ? e.message : 'No pudimos crear tu cuenta.')
     } finally {

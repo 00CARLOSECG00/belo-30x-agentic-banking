@@ -53,6 +53,15 @@ async function parseErrorMessage(response: Response): Promise<string> {
   return text
 }
 
+export class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
 export async function apiRequest<T>(
   template: string,
   options: RequestInit = {},
@@ -64,7 +73,7 @@ export async function apiRequest<T>(
     headers: authHeaders(options.headers),
   })
   if (!response.ok) {
-    throw new Error(await parseErrorMessage(response))
+    throw new ApiError(await parseErrorMessage(response), response.status)
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>

@@ -18,6 +18,7 @@ import {
 import { useEffect, useState } from 'react'
 import { config } from '@/config/env'
 import {
+  ApiError,
   apiRequest,
   clearSession,
   getAccessToken,
@@ -125,7 +126,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         return
       }
 
-      if (active) setReady(false)
+      const cachedUser = getStoredUser()
+      if (cachedUser?.id && active) {
+        setHandle(cachedUser.belotag)
+        setFullName(cachedUser.full_name || 'Cuenta personal')
+        setReady(true)
+      } else if (active) {
+        setReady(false)
+      }
 
       try {
         const me = await apiRequest<SessionMeResponse>(config.endpoints.authMe)
@@ -149,10 +157,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         }
 
         if (active) setReady(true)
-      } catch {
-        clearSession()
-        if (active) setReady(false)
-        router.replace('/login')
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          clearSession()
+          if (active) setReady(false)
+          router.replace('/login')
+          return
+        }
+        // If we already have a cached user and it's only a transient network error, keep UI usable
+        if (!cachedUser?.id) {
+          clearSession()
+          if (active) setReady(false)
+          router.replace('/login')
+        }
       }
     }
 
