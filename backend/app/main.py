@@ -6,7 +6,7 @@ import logging
 from decimal import Decimal
 from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
@@ -49,6 +49,10 @@ from app.notifications.dispatcher import build_magic_link, dispatch_notification
 from app.policy.approvals import create_validated_approval
 from app.policy.engine import PolicyDecision, PolicyEngine
 from app.policy.fx import get_usd_rate
+from app.reports.pdf_generator import (
+    generate_proposal_audit_pdf,
+    generate_user_summary_pdf,
+)
 from app.schemas.audit import AuditStepEntry
 from app.schemas.auth import (
     AuthResponse,
@@ -92,6 +96,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 routing_service = RoutingService()
@@ -772,6 +777,60 @@ async def fetch_proposal_audit(proposal_id: str) -> list[AuditStepEntry]:
             status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
         )
     return get_proposal_audit_logs(proposal_id)
+
+
+@app.get("/api/proposals/{proposal_id}/audit-pdf")
+async def download_proposal_audit_pdf(
+    proposal_id: str,
+    current_user: UserSessionInfo = Depends(get_current_user),
+) -> Response:
+    """Generate and download an individual PDF audit receipt for a proposal."""
+    proposal = get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(
+            status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
+        )
+    if proposal.user_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="No tienes permiso para descargar el comprobante de esta propuesta.",
+        )
+
+    audit_logs = get_proposal_audit_logs(proposal_id)
+    pdf_bytes = generate_proposal_audit_pdf(
+        proposal=proposal,
+        user=current_user,
+        audit_logs=audit_logs,
+    )
+    filename = f"belo-auditoria-{proposal.id[:8]}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/users/{user_id}/reports/summary-pdf")
+async def download_user_summary_pdf(
+    user_id: str,
+    current_user: UserSessionInfo = Depends(get_current_user),
+) -> Response:
+    """Generate and download a consolidated PDF statement of all user operations."""
+    if user_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="No tienes permiso para descargar el resumen de otro usuario.",
+        )
+
+    proposals = list_user_proposals(user_id)
+    pdf_bytes = generate_user_summary_pdf(user=current_user, proposals=proposals)
+    safe_tag = current_user.belotag.lstrip("$").replace(" ", "_") or "usuario"
+    filename = f"belo-resumen-{safe_tag}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 if __name__ == "__main__":

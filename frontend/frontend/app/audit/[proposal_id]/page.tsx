@@ -3,9 +3,9 @@
 import { useEffect, useState } from 'react'
 import Link from 'next/link'
 import { useParams } from 'next/navigation'
-import { Activity, ArrowLeft, Check, Clock3, Copy, Fingerprint, ShieldCheck } from 'lucide-react'
+import { Activity, ArrowLeft, Check, Clock3, Copy, Download, FileText, Fingerprint, ShieldCheck } from 'lucide-react'
 import { config } from '@/config/env'
-import { apiRequest, formatDateTime, formatProposalStatus } from '@/lib/api'
+import { apiRequest, downloadPdf, formatDateTime, formatProposalStatus, getStoredUser } from '@/lib/api'
 import type { AuditStepEntry, ProposalResponse } from '@/lib/types'
 
 const STAGE_LABELS: Record<AuditStepEntry['stage'], string> = {
@@ -45,6 +45,42 @@ export default function Audit() {
   const [loading, setLoading] = useState(true)
   const [copied, setCopied] = useState('')
   const [error, setError] = useState('')
+  const [auditPdfBusy, setAuditPdfBusy] = useState(false)
+  const [summaryPdfBusy, setSummaryPdfBusy] = useState(false)
+
+  async function handleDownloadAuditPdf() {
+    setAuditPdfBusy(true)
+    setError('')
+    try {
+      await downloadPdf(
+        config.endpoints.proposalAuditPdf,
+        { proposal_id },
+        `belo-auditoria-${proposal_id.slice(0, 8)}.pdf`,
+      )
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No se pudo generar el comprobante PDF.')
+    } finally {
+      setAuditPdfBusy(false)
+    }
+  }
+
+  async function handleDownloadSummaryPdf() {
+    const activeUser = getStoredUser()
+    if (!activeUser?.id) return
+    setSummaryPdfBusy(true)
+    setError('')
+    try {
+      await downloadPdf(
+        config.endpoints.userSummaryPdf,
+        { user_id: activeUser.id },
+        `belo-resumen-${activeUser.belotag.replace('$', '')}.pdf`,
+      )
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No se pudo generar el resumen PDF.')
+    } finally {
+      setSummaryPdfBusy(false)
+    }
+  }
 
   useEffect(() => {
     let active = true
@@ -96,9 +132,29 @@ export default function Audit() {
           </h1>
           <p className="subtitle">Cada paso, registrado y verificable.</p>
         </div>
-        <span className="audit-secure-pill">
-          <ShieldCheck size={14} /> {statusInfo ? statusInfo.label : 'Registro seguro'}
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="button-secondary"
+            disabled={auditPdfBusy}
+            onClick={() => void handleDownloadAuditPdf()}
+          >
+            <FileText size={14} />{' '}
+            {auditPdfBusy ? 'Generando PDF...' : 'Descargar comprobante PDF'}
+          </button>
+          <button
+            type="button"
+            className="button-secondary"
+            disabled={summaryPdfBusy}
+            onClick={() => void handleDownloadSummaryPdf()}
+          >
+            <Download size={14} />{' '}
+            {summaryPdfBusy ? 'Generando PDF...' : 'Descargar resumen PDF'}
+          </button>
+          <span className="audit-secure-pill">
+            <ShieldCheck size={14} /> {statusInfo ? statusInfo.label : 'Registro seguro'}
+          </span>
+        </div>
       </div>
 
       {error && (

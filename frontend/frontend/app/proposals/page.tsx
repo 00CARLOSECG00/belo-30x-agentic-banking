@@ -3,11 +3,12 @@
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { Clock3, Fingerprint, RefreshCw } from 'lucide-react'
+import { Clock3, Download, FileText, Fingerprint, RefreshCw } from 'lucide-react'
 import { config } from '@/config/env'
 import {
   apiRequest,
   computeRouteFeeUsd,
+  downloadPdf,
   formatEventTitle,
   formatProposalStatus,
   formatRelativeTime,
@@ -32,6 +33,42 @@ export default function Proposals() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState('')
+  const [pdfBusyId, setPdfBusyId] = useState('')
+  const [summaryPdfBusy, setSummaryPdfBusy] = useState(false)
+
+  async function handleDownloadAuditPdf(proposalId: string) {
+    setPdfBusyId(proposalId)
+    setError('')
+    try {
+      await downloadPdf(
+        config.endpoints.proposalAuditPdf,
+        { proposal_id: proposalId },
+        `belo-auditoria-${proposalId.slice(0, 8)}.pdf`,
+      )
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No se pudo generar el comprobante PDF.')
+    } finally {
+      setPdfBusyId('')
+    }
+  }
+
+  async function handleDownloadSummaryPdf() {
+    const activeUser = getStoredUser()
+    if (!activeUser?.id) return
+    setSummaryPdfBusy(true)
+    setError('')
+    try {
+      await downloadPdf(
+        config.endpoints.userSummaryPdf,
+        { user_id: activeUser.id },
+        `belo-resumen-${activeUser.belotag.replace('$', '')}.pdf`,
+      )
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No se pudo generar el resumen PDF.')
+    } finally {
+      setSummaryPdfBusy(false)
+    }
+  }
 
   const load = useCallback(async () => {
     const activeUser = getStoredUser()
@@ -106,9 +143,19 @@ export default function Proposals() {
           </h1>
           <p className="subtitle">Vos decidís qué pasa con cada movimiento.</p>
         </div>
-        <button className="button-secondary" onClick={() => void load()} disabled={loading}>
-          <RefreshCw size={15} /> {loading ? 'Actualizando…' : 'Actualizar'}
-        </button>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="button-secondary"
+            onClick={() => void handleDownloadSummaryPdf()}
+            disabled={summaryPdfBusy}
+          >
+            <Download size={15} /> {summaryPdfBusy ? 'Generando PDF...' : 'Descargar resumen PDF'}
+          </button>
+          <button className="button-secondary" onClick={() => void load()} disabled={loading}>
+            <RefreshCw size={15} /> {loading ? 'Actualizando…' : 'Actualizar'}
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -191,6 +238,15 @@ export default function Proposals() {
                       <span>{formatRelativeTime(p.created_at)}</span>
                     </div>
                     <div className="proposal-actions">
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        disabled={pdfBusyId === p.id}
+                        onClick={() => void handleDownloadAuditPdf(p.id)}
+                      >
+                        <FileText size={14} />{' '}
+                        {pdfBusyId === p.id ? 'Generando PDF...' : 'Descargar comprobante PDF'}
+                      </button>
                       <Link href={`/approve/${p.id}`} className="button-secondary">
                         Revisar
                       </Link>
@@ -271,7 +327,18 @@ export default function Proposals() {
                       </strong>
                       <span>{formatRelativeTime(p.created_at)}</span>
                     </div>
-                    <span className={`status-pill ${statusInfo.tone}`}>{statusInfo.label}</span>
+                    <div className="proposal-actions">
+                      <span className={`status-pill ${statusInfo.tone}`}>{statusInfo.label}</span>
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        disabled={pdfBusyId === p.id}
+                        onClick={() => void handleDownloadAuditPdf(p.id)}
+                      >
+                        <FileText size={14} />{' '}
+                        {pdfBusyId === p.id ? 'Generando PDF...' : 'Descargar comprobante PDF'}
+                      </button>
+                    </div>
                     <Link
                       href={`/audit/${p.id}`}
                       className="audit-link"

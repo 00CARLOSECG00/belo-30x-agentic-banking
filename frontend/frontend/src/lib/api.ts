@@ -79,6 +79,38 @@ export async function apiRequest<T>(
   return response.json() as Promise<T>
 }
 
+export async function downloadPdf(
+  template: string,
+  params: Record<string, string | number>,
+  fallbackFilename: string,
+): Promise<void> {
+  const token = getAccessToken()
+  const headers: Record<string, string> = { Accept: 'application/pdf' }
+  if (token) headers.Authorization = `Bearer ${token}`
+
+  const response = await fetch(buildApiUrl(template, params), {
+    method: 'GET',
+    headers,
+  })
+  if (!response.ok) {
+    throw new ApiError(await parseErrorMessage(response), response.status)
+  }
+
+  const blob = await response.blob()
+  const disposition = response.headers.get('Content-Disposition') || ''
+  const match = disposition.match(/filename="?([^";]+)"?/i)
+  const filename = match?.[1] || fallbackFilename
+
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 export function getAccessToken(): string | null {
   if (typeof window === 'undefined') return null
   return localStorage.getItem(TOKEN_KEY)
