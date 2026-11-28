@@ -15,25 +15,25 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-# Set before importing the app: these win over backend/.env, so no real service is touched.
-os.environ.update(
-    {
-        "SUPABASE_URL": "",
-        "SUPABASE_KEY": "",
-        "SUPABASE_SERVICE_ROLE_KEY": "",
-        "GROQ_API_KEY": "",
-        "TELEGRAM_BOT_TOKEN": "",
-        "TELEGRAM_CHAT_ID": "",
-        "ALERT_WEBHOOK_URL": "",
-        "ALERT_BELOTAG": "",
-        "TELEGRAM_POLLING": "true",
-        "FRONTEND_URL": "http://localhost:3000",
-        "MAGIC_LINK_TTL_MINUTES": "15",
-        "MOCK_MODE": "true",
-        "DRY_RUN": "true",
-        "APP_SECRET_KEY": secrets.token_hex(24),
-    }
-)
+# No real service may be touched, whatever backend/.env contains.
+ISOLATED = {
+    "SUPABASE_URL": "",
+    "SUPABASE_KEY": "",
+    "SUPABASE_SERVICE_ROLE_KEY": "",
+    "GROQ_API_KEY": "",
+    "TELEGRAM_BOT_TOKEN": "",
+    "TELEGRAM_CHAT_ID": "",
+    "ALERT_WEBHOOK_URL": "",
+    "ALERT_BELOTAG": "",
+    "TELEGRAM_POLLING": True,
+    "FRONTEND_URL": "http://localhost:3000",
+    "MAGIC_LINK_TTL_MINUTES": 15,
+    "MOCK_MODE": True,
+    "DRY_RUN": True,
+    "APP_SECRET_KEY": secrets.token_hex(24),
+}
+# Environment variables win over backend/.env if the app is first imported here.
+os.environ.update({name: str(value) for name, value in ISOLATED.items()})
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import httpx  # noqa: E402
@@ -42,7 +42,10 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import main  # noqa: E402
 from app.core.config import settings  # noqa: E402
+from app.db import session  # noqa: E402
 from app.db.session import memory_store  # noqa: E402
+from app.mcp_belo.services.executor import ExecutorService  # noqa: E402
+from app.mcp_belo.services.router import RoutingService  # noqa: E402
 from app.notifications import channels, telegram  # noqa: E402
 from app.notifications.magic_link import (  # noqa: E402
     MagicLinkError,
@@ -53,6 +56,32 @@ from app.schemas.proposals import HumanDecisionRequest  # noqa: E402
 
 PIN = secrets.token_hex(4)
 CHAT_ID = "4242"
+
+_module_patches: list = []
+
+
+def setUpModule():
+    """Another test module may have loaded the app, and backend/.env, before this one."""
+    # The services keep the mode they were created with, so they are rebuilt as simulated.
+    simulated = {
+        "executor_service": ExecutorService(dry_run=True, mock_mode=True),
+        "routing_service": RoutingService(),
+    }
+    in_memory = {
+        "_supabase_client": None,
+        "_supabase_initialized": False,
+        "_fallback_active": False,
+    }
+    for target, values in ((settings, ISOLATED), (session, in_memory), (main, simulated)):
+        for name, value in values.items():
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            _module_patches.append(patcher)
+
+
+def tearDownModule():
+    while _module_patches:
+        _module_patches.pop().stop()
 
 
 def signed_part(url: str) -> str:
