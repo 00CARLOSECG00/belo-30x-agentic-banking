@@ -59,7 +59,7 @@ def to_usd(amount: Decimal, usd_rate: Optional[Decimal]) -> Optional[Decimal]:
 
 
 def format_amount(amount: Decimal, currency: str, amount_usd: Optional[Decimal]) -> str:
-    """'1000 COLt (≈ 0.23 USD)' o '120 USDT' si ya está en dólares."""
+    """'1000 COLt ≈ 0.23 USD' o '120 USDT' si ya está en dólares."""
     if amount_usd is None or is_usd_pegged(currency):
         return f"{amount} {currency}"
-    return f"{amount} {currency} (≈ {amount_usd} USD)"
+    return f"{amount} {currency} ≈ {amount_usd} USD"

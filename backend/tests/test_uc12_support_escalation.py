@@ -102,7 +102,7 @@ class SupportEscalationTests(unittest.TestCase):
             f"/api/proposals/{proposal.id}/escalate", headers=self.headers, json={}
         )
 
-        audit = self.client.get(f"/api/proposals/{proposal.id}/audit").json()
+        audit = self.client.get(f"/api/proposals/{proposal.id}/audit", headers=self.headers).json()
         steps = [entry for entry in audit if entry["stage"] == "ESCALATED_TO_SUPPORT"]
         self.assertEqual(len(steps), 1)
         step = steps[0]
@@ -125,13 +125,15 @@ class SupportEscalationTests(unittest.TestCase):
         self.assertTrue(second["already_escalated"])
         self.assertEqual(first["ticket"]["ticket_id"], second["ticket"]["ticket_id"])
 
-        audit = self.client.get(f"/api/proposals/{proposal.id}/audit").json()
+        audit = self.client.get(f"/api/proposals/{proposal.id}/audit", headers=self.headers).json()
         escalations = [e for e in audit if e["stage"] == "ESCALATED_TO_SUPPORT"]
         self.assertEqual(len(escalations), 1, "Re-escalating must not duplicate audit steps")
 
     def test_get_ticket_returns_null_before_escalation(self) -> None:
         proposal = self._proposal()
-        response = self.client.get(f"/api/proposals/{proposal.id}/support-ticket")
+        response = self.client.get(
+            f"/api/proposals/{proposal.id}/support-ticket", headers=self.headers
+        )
         self.assertEqual(response.status_code, 200)
         self.assertIsNone(response.json())
 
