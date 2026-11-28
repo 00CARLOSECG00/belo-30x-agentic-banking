@@ -1,6 +1,6 @@
 from decimal import Decimal
 from typing import Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class AllocationRule(BaseModel):
@@ -9,6 +9,17 @@ class AllocationRule(BaseModel):
     liquidity_pct: Decimal = Field(default=Decimal("50"), ge=0, le=100)  # Disponible para gastos
     savings_pct: Decimal = Field(default=Decimal("30"), ge=0, le=100)    # Ahorro en stablecoins
     investment_pct: Decimal = Field(default=Decimal("20"), ge=0, le=100) # Vaults Morpho / rendimiento
+
+    @model_validator(mode="after")
+    def _check_total_is_100(self) -> "AllocationRule":
+        """Si la distribución está activa, los porcentajes deben sumar exactamente 100 %."""
+        total = self.liquidity_pct + self.savings_pct + self.investment_pct
+        if self.enabled and total != Decimal("100"):
+            raise ValueError(
+                f"La distribución de ingresos debe sumar 100 % (liquidez {self.liquidity_pct} + "
+                f"ahorro {self.savings_pct} + inversión {self.investment_pct} = {total} %)."
+            )
+        return self
 
 
 class UserRuleConfig(BaseModel):
@@ -33,5 +44,5 @@ class UserRuleConfig(BaseModel):
     # Notificaciones y seguridad
     notify_on_blocked: bool = True
     notify_on_pending_approval: bool = True
-    notification_channel: Literal["WEB_AND_MOBILE_LINK", "WEB_ONLY"] = "WEB_AND_MOBILE_LINK"
+    notification_channel: Literal["EMAIL_MAGIC_LINK", "WEB_AND_MOBILE_LINK", "WEB_ONLY"] = "EMAIL_MAGIC_LINK"
     anomaly_threshold_multiplier: Decimal = Field(default=Decimal("3.0"), gt=1)  # Bloquea si supera 3x el promedio
