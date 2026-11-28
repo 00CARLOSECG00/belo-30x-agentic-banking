@@ -100,7 +100,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [userId, setUserId] = useState('')
 
   const isAuthPage = path === '/login' || path === '/register'
-  const isMobileApprove = path.startsWith('/approve/')
+  const isMobileApprove = path.startsWith('/approve/') || path === '/magic-approve'
   const isPublicRoute = isAuthPage || isMobileApprove
 
   useEffect(() => {

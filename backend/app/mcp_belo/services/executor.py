@@ -9,11 +9,17 @@ from decimal import Decimal
 from typing import Any
 
 from ..client.mcp_client import BeloMCPClient
-from ..exceptions import UnauthorizedExecutionError
+from ..exceptions import McpBeloError, UnauthorizedExecutionError
 from ..schemas.models import ExecutionReceipt, RouteOption, RouteStep, ValidatedApproval
 from .bridge import BridgeService
 
 _ALLOWED_APPROVERS: frozenset[str] = frozenset({"AUTO_RULE", "HUMAN_APPROVED"})
+_DISALLOWED_BURN_ADDRESSES: frozenset[str] = frozenset(
+    {
+        "0x000000000000000000000000000000000000dead",
+        "0x0000000000000000000000000000000000000000",
+    }
+)
 
 
 def _parse_bool_env(name: str, default: bool) -> bool:
@@ -157,8 +163,15 @@ class ExecutorService:
         extra_trace: dict[str, Any] = {}
 
         if step.step_type == "DIRECT_TRANSFER":
+            operation = "belo_swap" if step.from_token != step.to_token else "belo_withdraw_onchain"
+            if not is_simulation and operation == "belo_withdraw_onchain":
+                normalized_recipient = (recipient_address or "").strip().lower()
+                if not normalized_recipient or normalized_recipient in _DISALLOWED_BURN_ADDRESSES:
+                    raise McpBeloError(
+                        "Retiro on-chain real bloqueado: falta una dirección destino válida (recipient_address)."
+                    )
             mcp_result = await self.mcp_client.execute_operation(
-                operation="belo_swap" if step.from_token != step.to_token else "belo_withdraw_onchain",
+                operation=operation,
                 payload={
                     "proposal_id": proposal_id,
                     "from_currency": step.from_token,
