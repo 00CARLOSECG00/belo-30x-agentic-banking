@@ -19,9 +19,12 @@ from app.agents.explainer import generate_explanation
 from app.audit.logger import log_step
 from app.core.config import settings
 from app.core.security import (
+    MagicTokenError,
+    MagicTokenExpiredError,
     create_access_token,
     hash_password,
     verify_access_token,
+    verify_magic_link_token,
     verify_password,
 )
 from app.db.repositories import (
@@ -52,6 +55,10 @@ from app.mcp_belo.services.router import RoutingService
 from app.notifications import telegram
 from app.notifications.channels import channels_status, deliver_alert, describe_delivery
 from app.notifications.dispatcher import dispatch_notification, magic_link_for
+from app.notifications.email_service import (
+    send_magic_link_email,
+    should_send_magic_link_email,
+)
 from app.notifications.magic_link import (
     ACTIONABLE_STATUSES,
     MagicLinkError,
@@ -74,7 +81,13 @@ from app.schemas.auth import (
 )
 from app.schemas.balances import UserBalancesResponse
 from app.schemas.events import NormalizedEvent, RawEventInput
-from app.schemas.proposals import HumanDecisionRequest, ProposalCreate, ProposalResponse
+from app.schemas.proposals import (
+    HumanDecisionRequest,
+    MagicDecisionRequest,
+    MagicDecisionResponse,
+    ProposalCreate,
+    ProposalResponse,
+)
 from app.schemas.rules import UserRuleConfig
 from app.simulator.event_generator import build_scenario_event, list_scenarios
 
@@ -112,6 +125,7 @@ _cors_origins = list(
             "http://localhost:3000",
             "http://127.0.0.1:3000",
             settings.FRONTEND_URL.rstrip("/"),
+            settings.FRONTEND_BASE_URL.rstrip("/"),
         ]
     )
 )
@@ -155,6 +169,84 @@ def get_current_user(
     return UserSessionInfo.model_validate(sanitize_user(user))
 
 
+class UserOnboardRequest(BaseModel):
+    """Payload to create or retrieve a user by $belotag."""
+
+    belotag: str = Field(..., min_length=2, description="Ej: $carlos o carlos")
+    full_name: str = Field(default="")
+    email: str = Field(default="")
+
+
+class UserOnboardResponse(BaseModel):
+    access_token: str = ""
+    token_type: str = "bearer"
+    user: dict[str, Any]
+    rules: UserRuleConfig
+
+
+class ProcessEventResponse(BaseModel):
+    proposal: ProposalResponse
+    notification: dict[str, Any]
+    allocation_breakdown: Optional[dict[str, str]] = None
+
+
+class MagicLinkResponse(BaseModel):
+    url: str
+    expires_at: datetime
+    ttl_minutes: int
+
+
+class AlertResponse(BaseModel):
+    channels: dict[str, str]
+
+
+async def _send_alert(
+    proposal: ProposalResponse,
+    rules: UserRuleConfig,
+    email: Optional[dict[str, Any]] = None,
+    email_delivery: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Notify in-app and outside it, and record the delivery in the audit trail (UC10)."""
+    link = magic_link_for(proposal)
+    notification = dispatch_notification(proposal, rules, link)
+    if link is not None:
+        user = get_user_by_id(proposal.user_id) or {}
+        notification["channels"] = await deliver_alert(
+            proposal, rules, link, str(user.get("belotag", ""))
+        )
+
+    summary = "Alerta en la app"
+    if email_delivery is not None:
+        summary += (
+            f", Magic Link por correo ({email_delivery['mode']}) "
+            f"para {email_delivery['recipient'] or 'consola'}"
+        )
+    if notification.get("channels"):
+        summary += f" y envío externo ({describe_delivery(notification['channels'])})"
+    metadata = {
+        # The audit trail is readable by others: store the unsigned address only.
+        "magic_link": build_review_url(proposal.id),
+        "review_url": build_review_url(proposal.id),
+        "link_expires_at": notification["link_expires_at"],
+        "priority": notification["priority"],
+        "channel": notification["channel"],
+        "event_source": proposal.normalized_event.source,
+        "external": notification.get("channels", {}),
+    }
+    if email is not None:
+        notification["email_magic_link"] = email
+        metadata["email_magic_link"] = email
+    log_step(
+        proposal_id=proposal.id,
+        user_id=proposal.user_id,
+        stage="NOTIFIED",
+        actor="SYSTEM",
+        summary=f"{summary}.",
+        metadata=metadata,
+    )
+    return notification
+
+
 def _optional_user(
     credentials: Optional[HTTPAuthorizationCredentials],
 ) -> Optional[UserSessionInfo]:
@@ -187,66 +279,31 @@ def _owned_actionable_proposal(proposal_id: str, current_user: UserSessionInfo) 
     return proposal
 
 
-class UserOnboardRequest(BaseModel):
-    """Payload to create or retrieve a user by $belotag."""
-
-    belotag: str = Field(..., min_length=2, description="Ej: $carlos o carlos")
-    full_name: str = Field(default="")
-    email: str = Field(default="")
+# Sources that machines emit on their own (MCP server, Belo notifications).
+_AUTONOMOUS_SOURCES: frozenset[str] = frozenset({"BELO_INCOMING", "MCP_ALERT"})
 
 
-class UserOnboardResponse(BaseModel):
-    access_token: str = ""
-    token_type: str = "bearer"
-    user: dict[str, Any]
-    rules: UserRuleConfig
+def _authorize_event(
+    source: str,
+    user_id: str,
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> bool:
+    """Return True when the caller is the signed-in owner.
 
-
-class ProcessEventResponse(BaseModel):
-    proposal: ProposalResponse
-    notification: dict[str, Any]
-    allocation_breakdown: Optional[dict[str, str]] = None
-
-
-class MagicLinkResponse(BaseModel):
-    url: str
-    expires_at: datetime
-    ttl_minutes: int
-
-
-class AlertResponse(BaseModel):
-    channels: dict[str, str]
-
-
-async def _send_alert(proposal: ProposalResponse, rules: UserRuleConfig) -> dict[str, Any]:
-    """Notify in-app and outside it, and record the delivery in the audit trail (UC10)."""
-    link = magic_link_for(proposal)
-    notification = dispatch_notification(proposal, rules, link)
-    if link is not None:
-        user = get_user_by_id(proposal.user_id) or {}
-        notification["channels"] = await deliver_alert(
-            proposal, rules, link, str(user.get("belotag", ""))
+    Autonomous events may arrive without a session, so that UC3 can ask for approval by
+    email, but they never execute on their own and the caller never receives a signed link.
+    """
+    if credentials is not None:
+        _require_owner(user_id, get_current_user(credentials))
+        return True
+    if source not in _AUTONOMOUS_SOURCES:
+        raise HTTPException(
+            status_code=401,
+            detail="Autenticación requerida. Envía el header Authorization: Bearer <token>.",
         )
-
-    summary = "Alerta en la app"
-    if notification.get("channels"):
-        summary += f" y envío externo ({describe_delivery(notification['channels'])})"
-    # The audit trail is readable by others: store the unsigned address only.
-    log_step(
-        proposal_id=proposal.id,
-        user_id=proposal.user_id,
-        stage="NOTIFIED",
-        actor="SYSTEM",
-        summary=f"{summary}.",
-        metadata={
-            "review_url": build_review_url(proposal.id),
-            "link_expires_at": notification["link_expires_at"],
-            "priority": notification["priority"],
-            "channel": notification["channel"],
-            "external": notification.get("channels", {}),
-        },
-    )
-    return notification
+    if get_user_by_id(user_id) is None:
+        raise HTTPException(status_code=404, detail="El usuario del evento no existe.")
+    return False
 
 
 def _build_direct_fallback_routes(event: NormalizedEvent) -> tuple[RouteOption, list[RouteOption]]:
@@ -375,7 +432,10 @@ async def _compute_routes_for_event(
     return _build_direct_fallback_routes(event)
 
 
-async def _process_event_pipeline(raw_event: RawEventInput) -> ProcessEventResponse:
+async def _process_event_pipeline(
+    raw_event: RawEventInput,
+    by_owner: bool = True,
+) -> ProcessEventResponse:
     """Full end-to-end agentic pipeline: normalize -> route -> policy -> explain -> persist -> auto-execute."""
     rules = get_user_rules(raw_event.user_id)
 
@@ -387,6 +447,16 @@ async def _process_event_pipeline(raw_event: RawEventInput) -> ProcessEventRespo
 
     # 3. Deterministic policy evaluation (NEVER delegated to LLM)
     decision: PolicyDecision = PolicyEngine.evaluate(normalized, rules)
+
+    # Events received without a session never execute on their own.
+    if not by_owner and decision.status == "AUTO_APPROVED":
+        decision = decision.model_copy(
+            update={
+                "status": "PENDING_APPROVAL",
+                "approval_mode": None,
+                "reason": "Evento recibido sin sesión: requiere tu confirmación. " + decision.reason,
+            }
+        )
 
     # 4. Human-friendly Spanish explanation
     explanation = await generate_explanation(
@@ -463,8 +533,43 @@ async def _process_event_pipeline(raw_event: RawEventInput) -> ProcessEventRespo
         },
     )
 
-    # 7. In-app notification + external alert with a signed approval link
-    notification = await _send_alert(proposal, rules)
+    # 7a. Optional Email Magic Link (UC3)
+    email_delivery: Optional[dict[str, Any]] = None
+    if should_send_magic_link_email(proposal):
+        user_record = get_user_by_id(raw_event.user_id)
+        recipient_email = str(user_record.get("email") or "") if user_record else ""
+        recipient_name = str(user_record.get("full_name") or "") if user_record else ""
+        email_delivery = await asyncio.to_thread(
+            send_magic_link_email,
+            proposal,
+            recipient_email,
+            recipient_name,
+            decision.allocation_breakdown,
+        )
+        email_info = {
+            "triggered": True,
+            "sent": email_delivery["sent"],
+            "mode": email_delivery["mode"],
+            "recipient": email_delivery["recipient"],
+            "reason": email_delivery["reason"],
+        }
+    else:
+        email_info = {
+            "triggered": False,
+            "sent": False,
+            "mode": "in_app_only",
+            "recipient": "",
+            "reason": (
+                "Evento originado desde USER_PROMPT: aprobación únicamente in-app."
+                if normalized.source == "USER_PROMPT"
+                else f"No requiere correo en estado {proposal.status}."
+            ),
+        }
+
+    # 7b. In-app notification + external alerts (UC10), one audit step for all of them
+    notification = await _send_alert(
+        proposal, rules, email=email_info, email_delivery=email_delivery
+    )
 
     # 8. Immediate execution if AUTO_APPROVED by deterministic policy
     if decision.status == "AUTO_APPROVED":
@@ -499,6 +604,14 @@ async def _process_event_pipeline(raw_event: RawEventInput) -> ProcessEventRespo
             metadata=receipt.model_dump(mode="json"),
         )
         notification = dispatch_notification(proposal, rules)
+
+    if not by_owner:
+        # Whoever sent the event is not proven to be the owner: no signed link for them.
+        notification = {
+            **notification,
+            "magic_link": build_review_url(proposal.id),
+            "link_expires_at": None,
+        }
 
     return ProcessEventResponse(
         proposal=proposal,
@@ -661,12 +774,12 @@ async def update_user_rules(
 @app.post("/api/events/process", response_model=ProcessEventResponse)
 async def process_event(
     raw_event: RawEventInput,
-    current_user: UserSessionInfo = Depends(get_current_user),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
 ) -> ProcessEventResponse:
     """Normalize, route, evaluate deterministically, explain, audit, and optionally auto-execute."""
-    _require_owner(raw_event.user_id, current_user)
+    by_owner = _authorize_event(raw_event.source, raw_event.user_id, credentials)
     try:
-        return await _process_event_pipeline(raw_event)
+        return await _process_event_pipeline(raw_event, by_owner)
     except HTTPException:
         raise
     except Exception as exc:
@@ -680,15 +793,15 @@ async def process_event(
 async def simulate_event(
     scenario_name: str,
     user_id: str = Query(..., min_length=1, description="ID del usuario obtenido en /api/users/onboard"),
-    current_user: UserSessionInfo = Depends(get_current_user),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
 ) -> ProcessEventResponse:
     """Trigger one of the 4 pre-configured demo scenarios."""
-    _require_owner(user_id, current_user)
     try:
         raw_event = build_scenario_event(scenario_name=scenario_name, user_id=user_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return await _process_event_pipeline(raw_event)
+    by_owner = _authorize_event(raw_event.source, user_id, credentials)
+    return await _process_event_pipeline(raw_event, by_owner)
 
 
 @app.get("/api/proposals/{proposal_id}")
@@ -757,7 +870,7 @@ async def fetch_user_proposals(user_id: str) -> list[ProposalResponse]:
 
 
 # How the decider proved who they are; recorded in the audit trail.
-AuthMethod = Literal["session", "magic_link", "telegram_button"]
+AuthMethod = Literal["session", "magic_link", "telegram_button", "email_magic_link"]
 
 # Proposals being decided right now, so two simultaneous requests cannot execute twice.
 _decisions_in_progress: set[str] = set()
@@ -772,7 +885,7 @@ async def decide_proposal(
 ) -> ProposalResponse:
     """Record a human APPROVE or REJECT decision and execute via mcp_belo if approved.
 
-    Requires the owner's session, or the signed value of the approval link in X-Approval-Token.
+    Requires the owner's session, or the signed value of an approval link in X-Approval-Token.
     """
     proposal = get_proposal(proposal_id)
     if proposal is None:
@@ -780,23 +893,26 @@ async def decide_proposal(
             status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
         )
 
-    auth_method = _authorize_decision(proposal, credentials, x_approval_token)
+    auth_method = _authorize_decision(
+        proposal, credentials, x_approval_token, decision_req.decision
+    )
     if auth_method == "magic_link" and decision_req.decided_via == "WEB_UI":
         decision_req = decision_req.model_copy(update={"decided_via": "MOBILE_LINK"})
-    return await _decide_once(proposal.id, decision_req, auth_method)
+    return await _execute_human_decision(proposal, decision_req, auth_method)
 
 
 def _authorize_decision(
     proposal: ProposalResponse,
     credentials: Optional[HTTPAuthorizationCredentials],
     approval_value: Optional[str],
+    decision: str,
 ) -> AuthMethod:
     user = _optional_user(credentials)
     is_owner = user is not None and user.id == proposal.user_id
 
     if approval_value:
         try:
-            verify_magic_token(approval_value, proposal.id, proposal.user_id)
+            verify_magic_token(approval_value, proposal.id, proposal.user_id, decision)
             return "magic_link"
         except MagicLinkError as exc:
             if not is_owner:
@@ -814,56 +930,57 @@ def _authorize_decision(
     return "session"
 
 
-async def _decide_once(
-    proposal_id: str,
-    decision_req: HumanDecisionRequest,
-    auth_method: AuthMethod,
-) -> ProposalResponse:
-    if proposal_id in _decisions_in_progress:
-        raise HTTPException(
-            status_code=409, detail="Ya se está procesando una decisión sobre esta propuesta."
-        )
-    _decisions_in_progress.add(proposal_id)
-    try:
-        return await _apply_decision(proposal_id, decision_req, auth_method)
-    finally:
-        _decisions_in_progress.discard(proposal_id)
-
-
 async def _decide_from_telegram(proposal_id: str, decision: str) -> ProposalResponse:
     """Callback of the Telegram buttons; the bot module already checked chat and expiry."""
-    proposal = get_proposal(proposal_id)
-    if proposal is not None and proposal.status == "SUSPICIOUS_HOLD" and decision == "APPROVE":
-        raise HTTPException(
-            status_code=403,
-            detail="Una operación retenida solo se aprueba desde la pantalla de revisión.",
-        )
-    return await _decide_once(
-        proposal_id,
-        HumanDecisionRequest(decision=decision, decided_via="TELEGRAM"),
-        "telegram_button",
-    )
-
-
-async def _apply_decision(
-    proposal_id: str,
-    decision_req: HumanDecisionRequest,
-    auth_method: AuthMethod,
-) -> ProposalResponse:
     proposal = get_proposal(proposal_id)
     if proposal is None:
         raise HTTPException(
             status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
         )
-
-    if proposal.status not in ACTIONABLE_STATUSES:
+    if proposal.status == "SUSPICIOUS_HOLD" and decision == "APPROVE":
         raise HTTPException(
-            status_code=400,
-            detail=(
-                f"La propuesta '{proposal_id}' no puede decidirse en estado "
-                f"'{proposal.status}'."
-            ),
+            status_code=403,
+            detail="Una operación retenida solo se aprueba desde la pantalla de revisión.",
         )
+    return await _execute_human_decision(
+        proposal,
+        HumanDecisionRequest(decision=decision, decided_via="TELEGRAM"),
+        "telegram_button",
+    )
+
+
+async def _execute_human_decision(
+    proposal: ProposalResponse,
+    decision_req: HumanDecisionRequest,
+    auth_method: AuthMethod = "email_magic_link",
+) -> ProposalResponse:
+    """Shared UC3 -> UC9 human decision and execution pipeline, one decision at a time."""
+    if proposal.id in _decisions_in_progress:
+        raise HTTPException(
+            status_code=409, detail="Ya se está procesando una decisión sobre esta propuesta."
+        )
+    _decisions_in_progress.add(proposal.id)
+    try:
+        current = get_proposal(proposal.id)
+        if current is None or current.status not in ACTIONABLE_STATUSES:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"La propuesta '{proposal.id}' no puede decidirse en estado "
+                    f"'{current.status if current else 'desconocido'}'."
+                ),
+            )
+        return await _apply_decision(current, decision_req, auth_method)
+    finally:
+        _decisions_in_progress.discard(proposal.id)
+
+
+async def _apply_decision(
+    proposal: ProposalResponse,
+    decision_req: HumanDecisionRequest,
+    auth_method: AuthMethod,
+) -> ProposalResponse:
+    proposal_id = proposal.id
 
     if decision_req.decision == "REJECT":
         log_step(
@@ -964,7 +1081,7 @@ async def _apply_decision(
         },
     )
 
-    # APPROVE -> sign ValidatedApproval and execute via mcp_belo ExecutorService
+    # APPROVE -> sign ValidatedApproval and execute via mcp_belo ExecutorService (UC9)
     approval = create_validated_approval(
         proposal_id=proposal.id,
         approved_by="HUMAN_APPROVED",
@@ -1007,6 +1124,103 @@ async def _apply_decision(
         metadata=receipt.model_dump(mode="json"),
     )
     return updated
+
+
+def _already_decided_message(status: str) -> str:
+    """Return a user-friendly Spanish idempotency message for non-pending proposals."""
+    messages = {
+        "EXECUTED": "Esta operación ya fue aprobada y ejecutada previamente.",
+        "HUMAN_APPROVED": "Esta operación ya fue aprobada previamente.",
+        "AUTO_APPROVED": "Esta operación ya fue auto-aprobada por tus reglas.",
+        "REJECTED": "Esta operación ya fue rechazada previamente.",
+        "BLOCKED_RULE": "Esta operación fue bloqueada por tus reglas de seguridad.",
+        "FAILED": "Esta operación ya fue procesada pero falló durante su ejecución.",
+    }
+    return messages.get(
+        status,
+        f"Esta operación ya no se encuentra pendiente (estado actual: {status}).",
+    )
+
+
+@app.post("/api/proposals/magic-decision", response_model=MagicDecisionResponse)
+async def decide_proposal_via_magic_link(
+    payload: MagicDecisionRequest,
+) -> MagicDecisionResponse:
+    """Validate a signed email Magic Link JWT (no browser session required) and apply UC3/UC9."""
+    try:
+        claims = verify_magic_link_token(payload.token)
+    except MagicTokenExpiredError as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except MagicTokenError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    proposal_id = str(claims["proposal_id"])
+    token_user_id = str(claims["user_id"])
+    token_action = str(claims["action"]).lower()
+
+    requested_action = (
+        payload.decision.strip().lower() if payload.decision else token_action
+    )
+    if requested_action not in {"approve", "reject"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Decisión inválida. Debe ser 'approve' o 'reject'.",
+        )
+    if token_action in {"approve", "reject"} and requested_action != token_action:
+        raise HTTPException(
+            status_code=403,
+            detail="El enlace mágico no corresponde a la acción solicitada.",
+        )
+
+    normalized_decision = "APPROVE" if requested_action == "approve" else "REJECT"
+
+    proposal = get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(
+            status_code=404,
+            detail="La propuesta asociada a este enlace mágico no fue encontrada.",
+        )
+
+    if proposal.user_id != token_user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="El enlace mágico no pertenece al titular de esta propuesta.",
+        )
+
+    # Idempotency: if already decided or no longer pending, return current state cleanly
+    if proposal.status != "PENDING_APPROVAL":
+        return MagicDecisionResponse(
+            status="ALREADY_DECIDED",
+            already_decided=True,
+            decision=normalized_decision,
+            message=_already_decided_message(proposal.status),
+            proposal=proposal,
+        )
+
+    updated = await _execute_human_decision(
+        proposal=proposal,
+        decision_req=HumanDecisionRequest(
+            decision=normalized_decision,
+            decided_via="EMAIL_MAGIC_LINK",
+        ),
+    )
+
+    if normalized_decision == "APPROVE":
+        return MagicDecisionResponse(
+            status="EXECUTED",
+            already_decided=False,
+            decision="APPROVE",
+            message="Operación aprobada y ejecutada exitosamente mediante Magic Link.",
+            proposal=updated,
+        )
+
+    return MagicDecisionResponse(
+        status="REJECTED",
+        already_decided=False,
+        decision="REJECT",
+        message="Operación rechazada correctamente mediante Magic Link. No se movieron fondos.",
+        proposal=updated,
+    )
 
 
 @app.get("/api/proposals/{proposal_id}/audit", response_model=list[AuditStepEntry])

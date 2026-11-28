@@ -35,13 +35,18 @@ class Settings(BaseSettings):
     GROQ_MODEL: str = "qwen/qwen3.8-27b"
 
     FRONTEND_URL: str = "http://localhost:3000"
+    FRONTEND_BASE_URL: str = "http://localhost:3000"
     APP_SECRET_KEY: str = "belo-30x-dev-secret-change-in-production"
+
+    EMAILJS_SERVICE_ID: str = ""
+    EMAILJS_TEMPLATE_ID: str = ""
+    EMAILJS_PUBLIC_KEY: str = ""
+    EMAILJS_PRIVATE_KEY: str = ""
+
+    MAGIC_LINK_TTL_MINUTES: int = 30
 
     MOCK_MODE: bool = True
     DRY_RUN: bool = True
-
-    # UC3: signed approval links
-    MAGIC_LINK_TTL_MINUTES: int = 15
 
     # UC10: external alerts. Only the account named in ALERT_BELOTAG is notified.
     ALERT_BELOTAG: str = ""

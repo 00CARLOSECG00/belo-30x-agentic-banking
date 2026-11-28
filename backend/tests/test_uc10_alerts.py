@@ -1,4 +1,4 @@
-"""UC3 (signed approval links) and UC10 (alerts). Runs offline, in memory.
+"""UC10 (alerts), the approval links built on UC3, and the access rules. Runs offline.
 
     cd backend
     python -m unittest discover -s tests -v
@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import secrets
 import sys
 import time
@@ -15,37 +14,15 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-# No real service may be touched, whatever backend/.env contains.
-ISOLATED = {
-    "SUPABASE_URL": "",
-    "SUPABASE_KEY": "",
-    "SUPABASE_SERVICE_ROLE_KEY": "",
-    "GROQ_API_KEY": "",
-    "TELEGRAM_BOT_TOKEN": "",
-    "TELEGRAM_CHAT_ID": "",
-    "ALERT_WEBHOOK_URL": "",
-    "ALERT_BELOTAG": "",
-    "TELEGRAM_POLLING": True,
-    "FRONTEND_URL": "http://localhost:3000",
-    "MAGIC_LINK_TTL_MINUTES": 15,
-    "MOCK_MODE": True,
-    "DRY_RUN": True,
-    "APP_SECRET_KEY": secrets.token_hex(24),
-}
-# Environment variables win over backend/.env if the app is first imported here.
-os.environ.update({name: str(value) for name, value in ISOLATED.items()})
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from support import ApiCase, setUpModule, tearDownModule  # noqa: E402,F401  (also isolates)
 
 import httpx  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
 
 from app import main  # noqa: E402
+from app.core import security  # noqa: E402
 from app.core.config import settings  # noqa: E402
-from app.db import session  # noqa: E402
-from app.db.session import memory_store  # noqa: E402
-from app.mcp_belo.services.executor import ExecutorService  # noqa: E402
-from app.mcp_belo.services.router import RoutingService  # noqa: E402
 from app.notifications import channels, telegram  # noqa: E402
 from app.notifications.magic_link import (  # noqa: E402
     MagicLinkError,
@@ -54,34 +31,7 @@ from app.notifications.magic_link import (  # noqa: E402
 )
 from app.schemas.proposals import HumanDecisionRequest  # noqa: E402
 
-PIN = secrets.token_hex(4)
 CHAT_ID = "4242"
-
-_module_patches: list = []
-
-
-def setUpModule():
-    """Another test module may have loaded the app, and backend/.env, before this one."""
-    # The services keep the mode they were created with, so they are rebuilt as simulated.
-    simulated = {
-        "executor_service": ExecutorService(dry_run=True, mock_mode=True),
-        "routing_service": RoutingService(),
-    }
-    in_memory = {
-        "_supabase_client": None,
-        "_supabase_initialized": False,
-        "_fallback_active": False,
-    }
-    for target, values in ((settings, ISOLATED), (session, in_memory), (main, simulated)):
-        for name, value in values.items():
-            patcher = mock.patch.object(target, name, value)
-            patcher.start()
-            _module_patches.append(patcher)
-
-
-def tearDownModule():
-    while _module_patches:
-        _module_patches.pop().stop()
 
 
 def signed_part(url: str) -> str:
@@ -89,85 +39,40 @@ def signed_part(url: str) -> str:
     return url.split("#t=", 1)[1]
 
 
+def issued_an_hour_ago():
+    return mock.patch.object(security.time, "time", return_value=time.time() - 3600)
+
+
 class MagicLinkTokenTests(unittest.TestCase):
-    def test_round_trip_returns_expiry(self):
-        value, expires_at = create_magic_token("p1", "u1", now=1000)
-        self.assertEqual(expires_at, 1000 + 15 * 60)
-        self.assertEqual(verify_magic_token(value, "p1", "u1", now=1001), expires_at)
+    def test_round_trip_returns_the_expiry_of_the_team_token(self):
+        value, expires_at = create_magic_token("p1", "u1")
+        self.assertAlmostEqual(expires_at, time.time() + 30 * 60, delta=5)
+        self.assertEqual(verify_magic_token(value, "p1", "u1", "APPROVE"), expires_at)
+        self.assertEqual(security.verify_magic_link_token(value)["action"], "decide")
 
     def test_rejects_other_proposal_other_user_and_tampering(self):
-        value, expires_at = create_magic_token("p1", "u1")
-        signature = value.split(".", 1)[1]
+        value, _ = create_magic_token("p1", "u1")
         for bad, proposal, user in [
             (value, "p2", "u1"),
             (value, "p1", "u2"),
-            (f"{expires_at + 3600}.{signature}", "p1", "u1"),
-            (value[:-2], "p1", "u1"),
+            (value[:-3], "p1", "u1"),
             ("", "p1", "u1"),
-            ("abc.def", "p1", "u1"),
-            ("²." + signature, "p1", "u1"),
-            (f"{expires_at}.ñ", "p1", "u1"),
+            ("abc.def.ghi", "p1", "u1"),
         ]:
             with self.assertRaises(MagicLinkError, msg=bad):
                 verify_magic_token(bad, proposal, user)
 
+    def test_an_email_link_only_allows_its_own_action(self):
+        value = security.create_magic_link_token("p1", "u1", action="reject")
+        verify_magic_token(value, "p1", "u1", "REJECT")
+        with self.assertRaises(MagicLinkError):
+            verify_magic_token(value, "p1", "u1", "APPROVE")
+
     def test_expires(self):
-        value, expires_at = create_magic_token("p1", "u1", now=1000)
-        with self.assertRaisesRegex(MagicLinkError, "venció"):
-            verify_magic_token(value, "p1", "u1", now=expires_at)
-
-
-class ApiCase(unittest.TestCase):
-    def setUp(self):
-        memory_store.clear()
-        telegram._grants.clear()
-        self.client = TestClient(main.app)
-
-    def account(self, tag: str = "$ana") -> tuple[str, dict[str, str]]:
-        response = self.client.post(
-            "/api/auth/register",
-            json={"belotag": tag, "email": f"{tag[1:]}@example.test", "password": PIN},
-        )
-        self.assertEqual(response.status_code, 201, response.text)
-        body = response.json()
-        return body["user"]["id"], {"Authorization": f"Bearer {body['access_token']}"}
-
-    def event(self, user_id: str, headers: dict[str, str], amount="40", merchant="Tienda Nueva"):
-        return self.client.post(
-            "/api/events/process",
-            headers=headers,
-            json={
-                "user_id": user_id,
-                "source": "USER_PROMPT",
-                "raw_payload": {
-                    "event_type": "PAYMENT",
-                    "amount": amount,
-                    "from_currency": "USDT",
-                    "to_currency": "USDT",
-                    "merchant_or_target": merchant,
-                },
-            },
-        )
-
-    def pending(self, tag: str = "$ana"):
-        user_id, headers = self.account(tag)
-        body = self.event(user_id, headers).json()
-        self.assertEqual(body["proposal"]["status"], "PENDING_APPROVAL")
-        return user_id, headers, body["proposal"]["id"], body["notification"]
-
-    def decide(self, proposal_id: str, decision="APPROVE", headers=None, link=None):
-        sent = dict(headers or {})
-        if link:
-            sent["X-Approval-Token"] = link
-        return self.client.post(
-            f"/api/proposals/{proposal_id}/decide", headers=sent, json={"decision": decision}
-        )
-
-    def status_of(self, proposal_id: str) -> str:
-        return self.client.get(f"/api/proposals/{proposal_id}").json()["status"]
-
-    def audit(self, proposal_id: str) -> list[dict]:
-        return self.client.get(f"/api/proposals/{proposal_id}/audit").json()
+        with issued_an_hour_ago():
+            value = security.create_magic_link_token("p1", "u1")
+        with self.assertRaisesRegex(MagicLinkError, "expirado"):
+            verify_magic_token(value, "p1", "u1")
 
 
 class DecisionAccessTests(ApiCase):
@@ -188,7 +93,7 @@ class DecisionAccessTests(ApiCase):
         decision = next(e for e in trail if e["stage"] == "HUMAN_DECISION")
         self.assertEqual(decision["metadata"]["auth_method"], "magic_link")
         self.assertEqual(decision["metadata"]["decided_via"], "MOBILE_LINK")
-        self.assertNotIn(link.split(".", 1)[1], str(trail))
+        self.assertNotIn(link.rsplit(".", 1)[1], str(trail))
         self.assertNotIn("#t=", str(trail))
 
     def test_link_rejects_without_moving_money(self):
@@ -209,10 +114,11 @@ class DecisionAccessTests(ApiCase):
 
     def test_expired_link_is_refused(self):
         user_id, _headers, proposal_id, _notification = self.pending()
-        old, _ = create_magic_token(proposal_id, user_id, now=time.time() - 3600)
+        with issued_an_hour_ago():
+            old = security.create_magic_link_token(proposal_id, user_id)
         response = self.decide(proposal_id, link=old)
         self.assertEqual(response.status_code, 401)
-        self.assertIn("venció", response.json()["detail"])
+        self.assertIn("expirado", response.json()["detail"])
 
     def test_session_decides_only_own_proposals(self):
         _, owner, proposal_id, _ = self.pending()
@@ -242,7 +148,7 @@ class DecisionAccessTests(ApiCase):
         self.assertEqual(self.client.post(url, headers=stranger).status_code, 403)
         issued = self.client.post(url, headers=owner)
         self.assertEqual(issued.status_code, 200, issued.text)
-        self.assertEqual(issued.json()["ttl_minutes"], 15)
+        self.assertEqual(issued.json()["ttl_minutes"], 30)
         link = signed_part(issued.json()["url"])
         self.assertEqual(self.decide(proposal_id, "REJECT", link=link).status_code, 200)
         self.assertEqual(self.client.post(url, headers=owner).status_code, 400)
@@ -259,9 +165,10 @@ class DecisionAccessTests(ApiCase):
 
         async def both():
             request = HumanDecisionRequest(decision="APPROVE")
+            proposal = main.get_proposal(proposal_id)
             return await asyncio.gather(
-                main._decide_once(proposal_id, request, "session"),
-                main._decide_once(proposal_id, request, "session"),
+                main._execute_human_decision(proposal, request, "session"),
+                main._execute_human_decision(proposal, request),
                 return_exceptions=True,
             )
 
@@ -273,15 +180,36 @@ class DecisionAccessTests(ApiCase):
 
 
 class AccountAccessTests(ApiCase):
-    def test_events_need_the_owner_session(self):
+    def test_user_events_need_the_owner_session(self):
         user_id, owner = self.account()
         _, stranger = self.account("$eva")
         self.assertEqual(self.event(user_id, {}).status_code, 401)
         self.assertEqual(self.event(user_id, stranger).status_code, 403)
+        self.assertEqual(self.event(user_id, stranger, source="MCP_ALERT").status_code, 403)
         url = f"/api/events/simulate/subscription_aws_35?user_id={user_id}"
         self.assertEqual(self.client.post(url).status_code, 401)
         self.assertEqual(self.client.post(url, headers=stranger).status_code, 403)
         self.assertEqual(self.client.post(url, headers=owner).status_code, 200)
+
+    def test_machine_events_arrive_without_session_but_never_execute_alone(self):
+        user_id, owner = self.account()
+        recurring = dict(amount="35", merchant="AWS", source="MCP_ALERT", recurring=True)
+        response = self.event(user_id, {}, **recurring)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["proposal"]["status"], "PENDING_APPROVAL")
+        self.assertNotIn("#t=", response.text)
+        self.assertNotIn("token=", response.text)
+        balances = self.client.get(f"/api/users/{user_id}/balances").json()["assets"]
+        self.assertEqual(next(a["balance"] for a in balances if a["ticker"] == "USDT"), "1000.00")
+        # The same event sent by the owner follows the rules as before.
+        owned = self.event(user_id, owner, **recurring).json()
+        self.assertEqual(owned["proposal"]["status"], "EXECUTED")
+
+    def test_machine_scenarios_and_unknown_users(self):
+        user_id, _ = self.account()
+        url = "/api/events/simulate/income_800_usdt?user_id="
+        self.assertEqual(self.client.post(url + user_id).status_code, 200)
+        self.assertEqual(self.client.post(url + "no-existe").status_code, 404)
 
     def test_rules_change_only_with_the_owner_session(self):
         user_id, owner = self.account()
@@ -357,7 +285,7 @@ class AlertTests(ApiCase):
         self.assertNotIn("#t=", str(notified))
 
     def test_public_frontend_gets_a_url_button(self):
-        with mock.patch.object(settings, "FRONTEND_URL", "https://belo.example.com"):
+        with mock.patch.object(settings, "FRONTEND_BASE_URL", "https://belo.example.com"):
             self.pending()
         (message,) = self.sent()
         urls = [b["url"] for b in self.buttons(message) if "url" in b]
@@ -474,6 +402,40 @@ class AlertTests(ApiCase):
         body = received[0].read().decode()
         self.assertIn(proposal_id, body)
         self.assertIn("#t=", body)
+
+
+class EmailLinkTests(ApiCase):
+    """UC3 as merged in main, running on the shared decision pipeline."""
+
+    def pending_from_machine(self):
+        user_id, owner = self.account()
+        body = self.event(user_id, {}, source="BELO_INCOMING").json()
+        proposal_id = body["proposal"]["id"]
+        self.owners[proposal_id] = owner
+        return user_id, owner, proposal_id, body["notification"]
+
+    def magic(self, value: str, decision: str):
+        return self.client.post(
+            "/api/proposals/magic-decision", json={"token": value, "decision": decision}
+        )
+
+    def test_the_email_is_prepared_and_recorded_with_the_alert(self):
+        *_, proposal_id, notification = self.pending_from_machine()
+        self.assertEqual(notification["email_magic_link"]["mode"], "console_fallback")
+        notified = [e for e in self.audit(proposal_id) if e["stage"] == "NOTIFIED"]
+        self.assertEqual(len(notified), 1)
+        self.assertIn("Magic Link por correo", notified[0]["summary"])
+        self.assertNotIn("token=", str(notified))
+
+    def test_the_email_link_decides_without_session(self):
+        user_id, _, proposal_id, _ = self.pending_from_machine()
+        value = security.create_magic_link_token(proposal_id, user_id, action="approve")
+        self.assertEqual(self.magic(value, "reject").status_code, 403)
+        first = self.magic(value, "approve")
+        self.assertEqual(first.json()["status"], "EXECUTED", first.text)
+        self.assertTrue(self.magic(value, "approve").json()["already_decided"])
+        decision = next(e for e in self.audit(proposal_id) if e["stage"] == "HUMAN_DECISION")
+        self.assertEqual(decision["metadata"]["auth_method"], "email_magic_link")
 
 
 if __name__ == "__main__":

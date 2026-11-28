@@ -1,0 +1,17 @@
+.alert-stack{position:fixed;right:20px;bottom:20px;z-index:50;display:grid;gap:9px;width:min(390px,calc(100vw - 32px))}
+.alert-card{display:flex;align-items:center;gap:11px;padding:12px 13px;border-radius:14px;background:#1b1830;border:1px solid #4a3d80;box-shadow:0 14px 38px #0009;animation:alert-in .25s ease-out}
+.alert-card>svg{color:#e7c47d;flex-shrink:0}
+.alert-card>div{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.alert-card strong{font-size:11px}
+.alert-card small{font-size:9px;color:#a7a6ba;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.alert-card>button{background:none;border:0;color:#8c8b9f;display:grid;place-items:center;padding:3px}
+.alert-card.held{background:#2a171d;border-color:#7a3643}
+.alert-card.held>svg{color:#ff9b9b}
+@keyframes alert-in{from{opacity:0;transform:translateY(10px)}}
+.approval-warning.held{background:#301a20;border-color:#65333d;color:#ffb7bd;margin-top:0}
+.approval-signin{height:46px;width:100%;font-size:10px}
+.qr-placeholder{width:172px;height:172px;display:grid;place-items:center;color:#55555f;font-size:10px}
+.qr-modal>.button-secondary{margin-bottom:13px;flex-shrink:0}
+.qr-modal>.toast-message{margin:0 0 13px}
+@media(max-width:767px){.alert-stack{right:16px;bottom:78px}}
+.approval-card .route-compare{margin-left:0}

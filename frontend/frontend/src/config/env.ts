@@ -17,11 +17,6 @@ export const config = {
     proposalDetail: env('NEXT_PUBLIC_API_PROPOSAL_DETAIL', '/api/proposals/{proposal_id}'),
     proposalDecide: env('NEXT_PUBLIC_API_PROPOSAL_DECIDE', '/api/proposals/{proposal_id}/decide'),
     proposalAudit: env('NEXT_PUBLIC_API_PROPOSAL_AUDIT', '/api/proposals/{proposal_id}/audit'),
-    proposalMagicLink: env(
-      'NEXT_PUBLIC_API_PROPOSAL_MAGIC_LINK',
-      '/api/proposals/{proposal_id}/magic-link',
-    ),
-    proposalNotify: env('NEXT_PUBLIC_API_PROPOSAL_NOTIFY', '/api/proposals/{proposal_id}/notify'),
     proposalAuditPdf: env(
       'NEXT_PUBLIC_API_PROPOSAL_AUDIT_PDF',
       '/api/proposals/{proposal_id}/audit-pdf',

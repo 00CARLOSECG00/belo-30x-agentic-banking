@@ -26,6 +26,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
+import { alertEndpoints } from '@/config/alert-endpoints'
 import { config } from '@/config/env'
 import {
   apiRequest,
@@ -578,7 +579,7 @@ function MagicLinkModal({ proposalId, onClose }: { proposalId: string; onClose: 
   useEffect(() => {
     let active = true
     apiRequest<MagicLinkResponse>(
-      config.endpoints.proposalMagicLink,
+      alertEndpoints.magicLink,
       { method: 'POST' },
       { proposal_id: proposalId },
     )
@@ -598,7 +599,7 @@ function MagicLinkModal({ proposalId, onClose }: { proposalId: string; onClose: 
     setMessage('')
     try {
       const result = await apiRequest<AlertResponse>(
-        config.endpoints.proposalNotify,
+        alertEndpoints.notify,
         { method: 'POST' },
         { proposal_id: proposalId },
       )

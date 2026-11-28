@@ -6,6 +6,7 @@ import { BellRing, ShieldAlert, X } from 'lucide-react'
 import { config } from '@/config/env'
 import { apiRequest, formatEventTitle, isActionableStatus } from '@/lib/api'
 import type { ProposalResponse } from '@/lib/types'
+import './alerts.css'
 
 /** Pages dispatch this after creating or deciding something, to refresh the alerts at once. */
 export const CHECK_ALERTS = 'belo-check-alerts'
