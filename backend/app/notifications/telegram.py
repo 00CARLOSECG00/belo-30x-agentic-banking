@@ -95,6 +95,8 @@ def build_message(proposal: ProposalResponse, link: MagicLink) -> dict[str, Any]
         "",
         f"Vence en {settings.MAGIC_LINK_TTL_MINUTES} minutos y se decide una sola vez.",
     ]
+    if held:
+        lines.append("Para aprobarla, adjunta un comprobante en la pantalla de revisión.")
 
     keyboard: list[list[dict[str, str]]] = []
     if settings.TELEGRAM_POLLING:

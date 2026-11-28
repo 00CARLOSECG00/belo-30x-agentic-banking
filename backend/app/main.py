@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from app.agents.event_normalizer import normalize_event
 from app.agents.explainer import generate_explanation
 from app.audit.logger import log_step
+from app.cases.router import approval_block_reason, build_case_router
 from app.core.config import settings
 from app.core.security import (
     MagicTokenError,
@@ -982,6 +983,12 @@ async def _apply_decision(
 ) -> ProposalResponse:
     proposal_id = proposal.id
 
+    # UC11: a held operation needs a matching proof (or support) before it can be approved.
+    if decision_req.decision == "APPROVE":
+        blocked = approval_block_reason(proposal)
+        if blocked:
+            raise HTTPException(status_code=409, detail=blocked)
+
     if decision_req.decision == "REJECT":
         log_step(
             proposal_id=proposal.id,
@@ -1286,6 +1293,10 @@ async def download_user_summary_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# UC11: proof of support for held operations.
+app.include_router(build_case_router(_authorize_decision))
 
 
 if __name__ == "__main__":

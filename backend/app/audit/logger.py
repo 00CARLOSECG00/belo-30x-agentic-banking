@@ -10,6 +10,7 @@ from app.schemas.audit import AuditStepEntry
 
 AuditStage = Literal[
     "EVENT_CAPTURED",
+    "PROOF_SUBMITTED",
     "LLM_NORMALIZED",
     "RULE_EVALUATED",
     "ROUTE_OPTIMIZED",

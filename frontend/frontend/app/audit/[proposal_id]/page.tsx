@@ -10,6 +10,7 @@ import type { AuditStepEntry, ProposalResponse } from '@/lib/types'
 
 const STAGE_LABELS: Record<AuditStepEntry['stage'], string> = {
   EVENT_CAPTURED: 'Evento capturado',
+  PROOF_SUBMITTED: 'Comprobante adjuntado',
   LLM_NORMALIZED: 'Normalización inteligente',
   ROUTE_OPTIMIZED: 'Ruta optimizada',
   RULE_EVALUATED: 'Reglas determinísticas evaluadas',

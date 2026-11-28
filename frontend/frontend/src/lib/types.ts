@@ -182,6 +182,7 @@ export interface AuditStepEntry {
   step_order: number
   stage:
     | 'EVENT_CAPTURED'
+    | 'PROOF_SUBMITTED'
     | 'LLM_NORMALIZED'
     | 'RULE_EVALUATED'
     | 'ROUTE_OPTIMIZED'
