@@ -19,6 +19,24 @@ from app.schemas.rules import UserRuleConfig
 _CENT = Decimal("0.01")
 _HUNDRED = Decimal("100")
 
+# Operaciones que sacan plata de la cuenta: cuentan para presupuesto mensual y reserva mínima.
+# SWAP, BRIDGE, SAVING e INVESTMENT mueven valor dentro del portafolio del usuario.
+OUTFLOW_EVENT_TYPES: frozenset[str] = frozenset({"PAYMENT"})
+
+
+class PolicyContext(BaseModel):
+    """Estado del usuario que el motor necesita para reglas acumuladas.
+
+    Se calcula ANTES de evaluar (en main.py); si un dato es None la regla se omite.
+    """
+
+    month_spent_usd: Optional[Decimal] = Field(
+        default=None, description="Gasto ya aprobado/ejecutado en el mes calendario actual, en USD."
+    )
+    balance_usd: Optional[Decimal] = Field(
+        default=None, description="Saldo total actual del portafolio, en USD."
+    )
+
 
 class PolicyDecision(BaseModel):
     """Deterministic output of PolicyEngine.evaluate()."""
@@ -44,16 +62,18 @@ class PolicyEngine:
         event: NormalizedEvent,
         rules: UserRuleConfig,
         usd_rate: Optional[Decimal] = None,
+        context: Optional[PolicyContext] = None,
     ) -> PolicyDecision:
         """Apply hard financial guardrails in strict priority order.
 
         ``usd_rate`` = USD por 1 unidad de ``event.from_currency`` (ver app.policy.fx.get_usd_rate).
         Los límites de las reglas están en USD, así que todo se compara contra ``amount_usd``.
+        ``context`` = gasto del mes y saldo actual para presupuesto mensual y reserva mínima.
         """
         if usd_rate is None and is_usd_pegged(event.from_currency):
             usd_rate = Decimal("1")
         amount_usd = to_usd(event.amount, usd_rate)
-        decision = PolicyEngine._evaluate(event, rules, amount_usd)
+        decision = PolicyEngine._evaluate(event, rules, amount_usd, context or PolicyContext())
         return decision.model_copy(update={"amount_usd": amount_usd})
 
     @staticmethod
@@ -61,6 +81,7 @@ class PolicyEngine:
         event: NormalizedEvent,
         rules: UserRuleConfig,
         amount_usd: Optional[Decimal],
+        context: PolicyContext,
     ) -> PolicyDecision:
         amount_label = format_amount(event.amount, event.from_currency, amount_usd)
 
@@ -99,6 +120,37 @@ class PolicyEngine:
                     f"supera tu límite máximo por transacción de {rules.max_single_tx_usd} USD."
                 ),
             )
+
+        is_outflow = event.event_type in OUTFLOW_EVENT_TYPES
+
+        # 2b. Presupuesto mensual (gasto acumulado del mes + esta operación)
+        if is_outflow and amount_usd is not None and context.month_spent_usd is not None:
+            projected = (context.month_spent_usd + amount_usd).quantize(_CENT, rounding=ROUND_HALF_UP)
+            if projected > rules.monthly_budget_usd:
+                available = max(rules.monthly_budget_usd - context.month_spent_usd, Decimal("0"))
+                return PolicyDecision(
+                    status="BLOCKED_RULE",
+                    approval_mode=None,
+                    reason=(
+                        f"Operación bloqueada: con {amount_label} tu gasto del mes llegaría a "
+                        f"{projected} USD y tu presupuesto mensual es {rules.monthly_budget_usd} USD. "
+                        f"Te quedan {available.quantize(_CENT)} USD disponibles este mes."
+                    ),
+                )
+
+        # 2c. Reserva mínima (el saldo después de pagar no puede quedar por debajo)
+        if is_outflow and amount_usd is not None and context.balance_usd is not None:
+            remaining = (context.balance_usd - amount_usd).quantize(_CENT, rounding=ROUND_HALF_UP)
+            if remaining < rules.min_reserve_balance_usd:
+                return PolicyDecision(
+                    status="BLOCKED_RULE",
+                    approval_mode=None,
+                    reason=(
+                        f"Operación bloqueada: después de pagar {amount_label} tu saldo quedaría en "
+                        f"{remaining} USD, por debajo de tu reserva mínima de "
+                        f"{rules.min_reserve_balance_usd} USD."
+                    ),
+                )
 
         # 3. Allowed chains allowlist
         allowed_chains = {chain.strip().lower() for chain in rules.allowed_chains}

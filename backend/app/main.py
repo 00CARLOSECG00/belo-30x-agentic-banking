@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -47,7 +48,7 @@ from app.mcp_belo.services.executor import ExecutorService
 from app.mcp_belo.services.router import RoutingService
 from app.notifications.dispatcher import build_magic_link, dispatch_notification
 from app.policy.approvals import create_validated_approval
-from app.policy.engine import PolicyDecision, PolicyEngine
+from app.policy.engine import OUTFLOW_EVENT_TYPES, PolicyContext, PolicyDecision, PolicyEngine
 from app.policy.fx import get_usd_rate
 from app.reports.pdf_generator import (
     generate_proposal_audit_pdf,
@@ -275,6 +276,51 @@ async def _compute_routes_for_event(
     return _build_direct_fallback_routes(event)
 
 
+_SPENT_STATUSES = {"AUTO_APPROVED", "HUMAN_APPROVED", "EXECUTED"}
+
+
+async def _build_policy_context(user_id: str) -> PolicyContext:
+    """Gasto del mes (USD) y saldo actual (USD) para las reglas acumuladas del Policy Engine.
+
+    Si algo falla devuelve None en ese campo y el motor omite la regla correspondiente.
+    """
+    balance_usd = None
+    try:
+        balance_usd = get_user_balances(user_id).total_usd
+    except Exception as exc:
+        logger.warning("No pude leer saldos de %s para la reserva mínima (%s).", user_id, exc)
+
+    month_spent_usd = None
+    try:
+        now = datetime.now(timezone.utc)
+        rates: dict[str, Decimal | None] = {}
+        total = Decimal("0")
+        for proposal in list_user_proposals(user_id):
+            created = proposal.created_at
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            event = proposal.normalized_event
+            if (
+                proposal.status not in _SPENT_STATUSES
+                or event.event_type not in OUTFLOW_EVENT_TYPES
+                or (created.year, created.month) != (now.year, now.month)
+            ):
+                continue
+            currency = event.from_currency
+            if currency not in rates:
+                rates[currency] = await get_usd_rate(currency)
+            rate = rates[currency]
+            if rate is None:
+                # Sin precio no se puede sumar con certeza: se omite la regla de presupuesto.
+                raise ValueError(f"sin precio USD para {currency}")
+            total += event.amount * rate
+        month_spent_usd = total.quantize(Decimal("0.01"))
+    except Exception as exc:
+        logger.warning("No pude calcular el gasto del mes de %s (%s).", user_id, exc)
+
+    return PolicyContext(month_spent_usd=month_spent_usd, balance_usd=balance_usd)
+
+
 async def _process_event_pipeline(raw_event: RawEventInput) -> ProcessEventResponse:
     """Full end-to-end agentic pipeline: normalize -> route -> policy -> explain -> persist -> auto-execute."""
     rules = get_user_rules(raw_event.user_id)
@@ -287,7 +333,10 @@ async def _process_event_pipeline(raw_event: RawEventInput) -> ProcessEventRespo
 
     # 3. Deterministic policy evaluation (NEVER delegated to LLM)
     usd_rate = await get_usd_rate(normalized.from_currency)
-    decision: PolicyDecision = PolicyEngine.evaluate(normalized, rules, usd_rate=usd_rate)
+    policy_context = await _build_policy_context(raw_event.user_id)
+    decision: PolicyDecision = PolicyEngine.evaluate(
+        normalized, rules, usd_rate=usd_rate, context=policy_context
+    )
 
     # 4. Human-friendly Spanish explanation
     explanation = await generate_explanation(
