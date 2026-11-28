@@ -26,6 +26,8 @@ const TICKET_STATUS_LABELS: Record<SupportTicket['status'], string> = {
 
 interface SupportEscalationProps {
   proposal: ProposalResponse
+  /** Signed Magic Link token when rendered outside an authenticated session. */
+  approvalToken?: string
   /** Called after a ticket is created, so the parent can refresh the audit trail. */
   onEscalated?: (ticket: SupportTicket) => void
 }
@@ -36,7 +38,7 @@ interface SupportEscalationProps {
  * Shown only on proposals whose risk persists. Opens a simulated compliance ticket and
  * renders its ID, case summary and review status. No external system is contacted.
  */
-export function SupportEscalation({ proposal, onEscalated }: SupportEscalationProps) {
+export function SupportEscalation({ proposal, approvalToken = '', onEscalated }: SupportEscalationProps) {
   const [ticket, setTicket] = useState<SupportTicket | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -53,9 +55,12 @@ export function SupportEscalation({ proposal, onEscalated }: SupportEscalationPr
       return
     }
     try {
+      const headers: Record<string, string> = approvalToken
+        ? { 'X-Approval-Token': approvalToken }
+        : {}
       const existing = await apiRequest<SupportTicket | null>(
         config.endpoints.proposalSupportTicket,
-        {},
+        { headers },
         { proposal_id: proposal.id },
       )
       setTicket(existing ?? null)
@@ -65,7 +70,7 @@ export function SupportEscalation({ proposal, onEscalated }: SupportEscalationPr
     } finally {
       setLoading(false)
     }
-  }, [eligible, proposal.id])
+  }, [approvalToken, eligible, proposal.id])
 
   useEffect(() => {
     void loadTicket()
@@ -76,10 +81,14 @@ export function SupportEscalation({ proposal, onEscalated }: SupportEscalationPr
     setError('')
     setNotice('')
     try {
+      const headers: Record<string, string> = approvalToken
+        ? { 'X-Approval-Token': approvalToken }
+        : {}
       const result = await apiRequest<EscalationResponse>(
         config.endpoints.proposalEscalate,
         {
           method: 'POST',
+          headers,
           body: JSON.stringify({ user_comment: comment.trim() || null }),
         },
         { proposal_id: proposal.id },

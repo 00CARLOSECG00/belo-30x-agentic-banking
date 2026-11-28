@@ -1,20 +1,20 @@
-"""Self-contained in-app alerts and mobile Magic Link generator (no external bots)."""
+"""In-app alert payload for a proposal; external delivery lives in ``channels``."""
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from datetime import datetime, timezone
+from typing import Any, Literal, Optional
 
-from app.core.config import settings
+from app.notifications.magic_link import (
+    ACTIONABLE_STATUSES,
+    MagicLink,
+    build_magic_link,
+    build_review_url,
+)
 from app.schemas.proposals import ProposalResponse, ProposalStatus
 from app.schemas.rules import UserRuleConfig
 
 NotificationPriority = Literal["LOW", "MEDIUM", "HIGH"]
-
-
-def build_magic_link(proposal_id: str) -> str:
-    """Generate the mobile approval Magic Link URL for a proposal."""
-    base_url = settings.FRONTEND_URL.rstrip("/")
-    return f"{base_url}/approve/{proposal_id}"
 
 
 def _priority_for_status(status: ProposalStatus) -> NotificationPriority:
@@ -38,12 +38,20 @@ def _title_for_status(status: ProposalStatus) -> str:
     return titles.get(status, "Actualización de propuesta")
 
 
+def magic_link_for(proposal: ProposalResponse) -> Optional[MagicLink]:
+    """A signed link exists only while the proposal still waits for a decision."""
+    if proposal.status not in ACTIONABLE_STATUSES:
+        return None
+    return build_magic_link(proposal.id, proposal.user_id)
+
+
 def dispatch_notification(
     proposal: ProposalResponse,
     rules: UserRuleConfig,
+    link: Optional[MagicLink] = None,
 ) -> dict[str, Any]:
-    """Build a self-contained in-app notification payload with mobile Magic Link."""
-    magic_link = build_magic_link(proposal.id)
+    """Build the in-app notification. Return it only to the owner: it may carry a signed link."""
+    link = link or magic_link_for(proposal)
     priority = _priority_for_status(proposal.status)
 
     should_alert = True
@@ -58,8 +66,11 @@ def dispatch_notification(
         "status": proposal.status,
         "channel": rules.notification_channel,
         "priority": priority,
-        "magic_link": magic_link,
+        "magic_link": link.url if link else build_review_url(proposal.id),
+        "link_expires_at": (
+            datetime.fromtimestamp(link.expires_at, timezone.utc).isoformat() if link else None
+        ),
         "title": _title_for_status(proposal.status),
         "message": proposal.human_explanation,
-        "requires_action": proposal.status in {"PENDING_APPROVAL", "SUSPICIOUS_HOLD"},
+        "requires_action": proposal.status in ACTIONABLE_STATUSES,
     }

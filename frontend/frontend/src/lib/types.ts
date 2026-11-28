@@ -26,7 +26,7 @@ export interface UserRuleConfig {
   income_allocation: AllocationRule
   notify_on_blocked: boolean
   notify_on_pending_approval: boolean
-  notification_channel: 'WEB_AND_MOBILE_LINK' | 'WEB_ONLY'
+  notification_channel: 'EMAIL_MAGIC_LINK' | 'WEB_AND_MOBILE_LINK' | 'WEB_ONLY'
   anomaly_threshold_multiplier: number | string
 }
 
@@ -147,7 +147,20 @@ export interface ProposalResponse {
   execution_receipt?: ExecutionReceipt | null
   created_at: string
   resolved_at?: string | null
-  magic_link?: string
+  // Only in GET /api/proposals/{id}
+  review_url?: string
+  approval_access?: 'session' | 'magic_link' | 'none'
+  link_expires_at?: string | null
+}
+
+export interface MagicLinkResponse {
+  url: string
+  expires_at: string
+  ttl_minutes: number
+}
+
+export interface AlertResponse {
+  channels: Record<string, 'sent' | 'failed' | 'skipped' | 'not_configured'>
 }
 
 export interface ProcessEventResponse {
@@ -169,6 +182,7 @@ export interface AuditStepEntry {
   step_order: number
   stage:
     | 'EVENT_CAPTURED'
+    | 'PROOF_SUBMITTED'
     | 'LLM_NORMALIZED'
     | 'RULE_EVALUATED'
     | 'ROUTE_OPTIMIZED'

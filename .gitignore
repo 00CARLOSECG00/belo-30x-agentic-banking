@@ -5,6 +5,9 @@
 *.pem
 *.key
 
+# Comprobantes que suben los usuarios (UC11)
+backend/var/
+
 # Python
 __pycache__/
 *.py[cod]

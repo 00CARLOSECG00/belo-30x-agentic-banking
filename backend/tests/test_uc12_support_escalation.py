@@ -140,7 +140,9 @@ class SupportEscalationTests(unittest.TestCase):
         self.client.post(
             f"/api/proposals/{proposal.id}/escalate", headers=self.headers, json={}
         )
-        body = self.client.get(f"/api/proposals/{proposal.id}/support-ticket").json()
+        body = self.client.get(
+            f"/api/proposals/{proposal.id}/support-ticket", headers=self.headers
+        ).json()
         self.assertEqual(body["ticket_id"], build_ticket_id(proposal.id))
         self.assertEqual(body["status"], "IN_REVIEW")
 
@@ -175,12 +177,29 @@ class SupportEscalationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
 
     def test_magic_link_caller_without_session_can_escalate(self) -> None:
-        """The mobile approval page has no session; escalation must still work there."""
+        """The mobile approval page has no session; a valid X-Approval-Token allows escalation."""
+        from app.core.security import create_magic_link_token
+
         proposal = self._proposal()
+        magic_token = create_magic_link_token(proposal.id, self.user_id, action="approve")
         response = self.client.post(
-            f"/api/proposals/{proposal.id}/escalate", json={}
+            f"/api/proposals/{proposal.id}/escalate",
+            headers={"X-Approval-Token": magic_token},
+            json={},
         )
         self.assertEqual(response.status_code, 200, response.text)
+        ticket_res = self.client.get(
+            f"/api/proposals/{proposal.id}/support-ticket",
+            headers={"X-Approval-Token": magic_token},
+        )
+        self.assertEqual(ticket_res.status_code, 200, ticket_res.text)
+
+    def test_anonymous_caller_without_session_or_token_is_rejected(self) -> None:
+        proposal = self._proposal()
+        res_post = self.client.post(f"/api/proposals/{proposal.id}/escalate", json={})
+        self.assertEqual(res_post.status_code, 401)
+        res_get = self.client.get(f"/api/proposals/{proposal.id}/support-ticket")
+        self.assertEqual(res_get.status_code, 401)
 
     def test_invalid_token_is_rejected(self) -> None:
         proposal = self._proposal()

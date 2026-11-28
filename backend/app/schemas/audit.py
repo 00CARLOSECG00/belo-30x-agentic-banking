@@ -9,6 +9,7 @@ class AuditStepEntry(BaseModel):
     step_order: int
     stage: Literal[
         "EVENT_CAPTURED",
+        "PROOF_SUBMITTED",
         "LLM_NORMALIZED",
         "RULE_EVALUATED",
         "ROUTE_OPTIMIZED",

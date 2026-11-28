@@ -230,6 +230,27 @@ def get_user_by_belotag_or_email(
     return None
 
 
+def user_has_password(user_id: str) -> bool:
+    """Whether the account is protected by a password. Answers True if it cannot tell."""
+    client = get_supabase_client()
+
+    if client is not None:
+        try:
+            res = (
+                client.table("users")
+                .select("password_hash")
+                .eq("id", user_id)
+                .limit(1)
+                .execute()
+            )
+            return bool(res.data and res.data[0].get("password_hash"))
+        except Exception as exc:
+            mark_supabase_fallback(exc)
+            return True
+
+    return bool(memory_store.users.get(user_id, {}).get("password_hash"))
+
+
 def create_registered_user(
     belotag: str,
     email: str,
@@ -283,6 +304,34 @@ def create_registered_user(
     return sanitize_user(payload)
 
 
+_USER_RULES_COLUMNS: tuple[str, ...] = (
+    "max_single_tx_usd",
+    "monthly_budget_usd",
+    "min_reserve_balance_usd",
+    "auto_approve_recurring_under_usd",
+    "require_approval_for_swaps",
+    "require_approval_for_investments",
+    "require_approval_for_bridges",
+    "allowed_merchants",
+    "allowed_chains",
+    "income_allocation",
+    "notify_on_blocked",
+    "notify_on_pending_approval",
+    "notification_channel",
+    "anomaly_threshold_multiplier",
+)
+
+
+def _extract_flat_user_rules(row: dict[str, Any]) -> UserRuleConfig:
+    """Parse flat public.user_rules columns (ignoring legacy rules_config/config JSONB)."""
+    flat_data = {
+        col: row[col]
+        for col in _USER_RULES_COLUMNS
+        if col in row and row[col] is not None
+    }
+    return UserRuleConfig.model_validate(flat_data)
+
+
 def get_user_rules(user_id: str) -> UserRuleConfig:
     """Fetch a user's deterministic rules, initializing defaults if missing."""
     client = get_supabase_client()
@@ -297,12 +346,13 @@ def get_user_rules(user_id: str) -> UserRuleConfig:
                 .execute()
             )
             if res.data:
-                row = res.data[0]
-                config_data = row.get("rules_config") or row.get("config") or row
-                return UserRuleConfig.model_validate(config_data)
+                parsed = _extract_flat_user_rules(res.data[0])
+                memory_store.user_rules[user_id] = parsed.model_dump(mode="json")
+                return parsed
             default_rules = UserRuleConfig()
             return upsert_user_rules(user_id, default_rules)
         except Exception as exc:
+            logger.exception("Error leyendo user_rules desde Supabase para %s", user_id)
             mark_supabase_fallback(exc)
 
     stored = memory_store.user_rules.get(user_id)
@@ -316,6 +366,11 @@ def get_user_rules(user_id: str) -> UserRuleConfig:
 def upsert_user_rules(user_id: str, rules: UserRuleConfig) -> UserRuleConfig:
     """Create or update a user's deterministic rules configuration."""
     serialized = rules.model_dump(mode="json")
+    flat_fields = {
+        col: serialized[col]
+        for col in _USER_RULES_COLUMNS
+        if col in serialized
+    }
     client = get_supabase_client()
 
     if client is not None:
@@ -323,35 +378,26 @@ def upsert_user_rules(user_id: str, rules: UserRuleConfig) -> UserRuleConfig:
         try:
             payload = {
                 "user_id": user_id,
-                "rules_config": serialized,
+                **flat_fields,
                 "updated_at": now_iso,
             }
-            client.table("user_rules").upsert(payload, on_conflict="user_id").execute()
-            memory_store.user_rules[user_id] = serialized
-            return rules
+            res = (
+                client.table("user_rules")
+                .upsert(
+                    payload,
+                    on_conflict="user_id",
+                    returning="representation",
+                )
+                .execute()
+            )
+            persisted = _extract_flat_user_rules(res.data[0]) if res.data else rules
+            memory_store.user_rules[user_id] = persisted.model_dump(mode="json")
+            return persisted
         except Exception as exc:
-            err_str = str(exc)
-            if "rules_config" in err_str or "PGRST204" in err_str:
-                try:
-                    alt_payload = {
-                        "user_id": user_id,
-                        "config": serialized,
-                        "updated_at": now_iso,
-                    }
-                    client.table("user_rules").upsert(alt_payload, on_conflict="user_id").execute()
-                    memory_store.user_rules[user_id] = serialized
-                    return rules
-                except Exception as alt_exc:
-                    logger.warning(
-                        "Tabla user_rules en Supabase no tiene columna rules_config/config (%s); "
-                        "guardando reglas en memoria sin desactivar Supabase para las demás tablas.",
-                        alt_exc,
-                    )
-                    memory_store.user_rules[user_id] = serialized
-                    return rules
+            logger.exception("Error guardando user_rules en Supabase para %s", user_id)
             mark_supabase_fallback(exc)
 
-    memory_store.user_rules[user_id] = serialized
+    memory_store.user_rules[user_id] = flat_fields
     return rules
 
 

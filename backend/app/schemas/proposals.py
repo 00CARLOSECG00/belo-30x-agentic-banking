@@ -56,9 +56,25 @@ class ProposalResponse(ProposalCreate):
 
 class HumanDecisionRequest(BaseModel):
     decision: Literal["APPROVE", "REJECT"]
-    decided_via: Literal["WEB_UI", "MOBILE_LINK", "TELEGRAM"] = "WEB_UI"
+    decided_via: Literal["WEB_UI", "MOBILE_LINK", "TELEGRAM", "EMAIL_MAGIC_LINK"] = "WEB_UI"
     user_comment: Optional[str] = None
     selected_route_id: Optional[str] = Field(
         default=None,
         description="ID opcional de una ruta alternativa de candidate_routes elegida manualmente por el usuario.",
     )
+
+
+class MagicDecisionRequest(BaseModel):
+    token: str = Field(..., min_length=10, description="JWT firmado recibido en el Magic Link.")
+    decision: Optional[Literal["approve", "reject", "APPROVE", "REJECT"]] = Field(
+        default=None,
+        description="Decisión solicitada ('approve' o 'reject'). Si se omite, se toma del token.",
+    )
+
+
+class MagicDecisionResponse(BaseModel):
+    status: Literal["EXECUTED", "REJECTED", "ALREADY_DECIDED"]
+    already_decided: bool = False
+    decision: Literal["APPROVE", "REJECT"]
+    message: str
+    proposal: ProposalResponse
