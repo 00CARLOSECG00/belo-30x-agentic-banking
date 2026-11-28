@@ -39,7 +39,7 @@ const INITIAL_RULES: UserRuleConfig = {
   },
   notify_on_blocked: true,
   notify_on_pending_approval: true,
-  notification_channel: 'WEB_AND_MOBILE_LINK',
+  notification_channel: 'EMAIL_MAGIC_LINK',
   anomaly_threshold_multiplier: 3,
 }
 
@@ -337,6 +337,89 @@ export default function Rules() {
                   require_approval_for_bridges: next,
                 })
               }}
+            />
+          </div>
+
+          <label className="form-label" style={{ marginTop: 14 }}>
+            Multiplicador de detección de anomalías
+            <span>Retiene operaciones que superen este múltiplo del monto base (150 USD)</span>
+            <div className="currency-input">
+              <span>×</span>
+              <input
+                type="number"
+                min="1.1"
+                step="0.5"
+                value={Number(rules.anomaly_threshold_multiplier)}
+                onChange={(e) =>
+                  setRules({
+                    ...rules,
+                    anomaly_threshold_multiplier: Number(e.target.value),
+                  })
+                }
+              />
+              <b>x</b>
+            </div>
+          </label>
+
+          <label className="form-label">
+            Canal de notificaciones
+            <span>Medio preferido para alertas y Magic Links</span>
+            <select
+              className="currency-input"
+              style={{ width: '100%', padding: '10px 12px', color: 'inherit', background: 'rgba(255,255,255,0.03)' }}
+              value={rules.notification_channel}
+              onChange={(e) =>
+                setRules({
+                  ...rules,
+                  notification_channel: e.target.value as UserRuleConfig['notification_channel'],
+                })
+              }
+            >
+              <option value="EMAIL_MAGIC_LINK">Email Magic Link + Web</option>
+              <option value="WEB_AND_MOBILE_LINK">Web y enlace móvil</option>
+              <option value="WEB_ONLY">Solo en la app Web</option>
+            </select>
+          </label>
+
+          <div className="rule-toggle-row">
+            <span className="rule-icon green">
+              <ShieldCheck size={17} />
+            </span>
+            <div>
+              <strong>Notificar aprobaciones pendientes</strong>
+              <small>Envía alerta cuando una operación requiere tu confirmación</small>
+            </div>
+            <button
+              type="button"
+              className={`switch ${rules.notify_on_pending_approval ? 'on' : ''}`}
+              aria-label="Alternar notificación en aprobaciones pendientes"
+              onClick={() =>
+                setRules({
+                  ...rules,
+                  notify_on_pending_approval: !rules.notify_on_pending_approval,
+                })
+              }
+            />
+          </div>
+
+          <div className="rule-toggle-row">
+            <span className="rule-icon purple">
+              <ShieldCheck size={17} />
+            </span>
+            <div>
+              <strong>Notificar operaciones bloqueadas</strong>
+              <small>Avisa cuando una regla detiene un gasto o red no permitida</small>
+            </div>
+            <button
+              type="button"
+              className={`switch ${rules.notify_on_blocked ? 'on' : ''}`}
+              aria-label="Alternar notificación en operaciones bloqueadas"
+              onClick={() =>
+                setRules({
+                  ...rules,
+                  notify_on_blocked: !rules.notify_on_blocked,
+                })
+              }
             />
           </div>
         </section>
