@@ -1,11 +1,249 @@
 'use client'
-import { useEffect, useState } from 'react'
+
+import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import { Clock3, Fingerprint, RefreshCw } from 'lucide-react'
 import { config } from '@/config/env'
-import { apiRequest } from '@/lib/api'
+import {
+  apiRequest,
+  computeRouteFeeUsd,
+  formatEventTitle,
+  formatProposalStatus,
+  formatRelativeTime,
+  getStoredUser,
+  isActionableStatus,
+} from '@/lib/api'
+import type { ProposalResponse } from '@/lib/types'
 import { TokenIcon } from '@/components/app-shell'
-type Proposal={id:string;ticker:string;chain:string;amount:string|number;merchant:string;reason:string;route:string}
-const examples:Proposal[]=[{id:'prop-8392',ticker:'USDT',chain:'arbitrum',amount:'245.00',merchant:'Netflix',reason:'Dentro de tu presupuesto mensual de suscripciones.',route:'Arbitrum'},{id:'prop-8391',ticker:'ARGt',chain:'polygon',amount:'128,500',merchant:'Mercado Libre',reason:'Comercio confiable · Compras cotidianas.',route:'Polygon'}]
-function normalize(input:unknown):Proposal[]{const payload=Array.isArray(input)?input:input&&typeof input==='object'&&Array.isArray((input as {proposals?:unknown}).proposals)?(input as {proposals:unknown[]}).proposals:[];return payload.map((row,index)=>{const p=row as Record<string,unknown>;return{id:String(p.id??p.proposal_id??`proposal-${index}`),ticker:String(p.ticker??p.token??p.asset??'USDT'),chain:String(p.chain??p.network??'arbitrum'),amount:String(p.amount??p.value??'0'),merchant:String(p.merchant??p.payee??p.title??'Operación'),reason:String(p.reason??p.explanation??p.description??'Revisá los detalles de esta operación.'),route:String(p.route??p.recommended_route??p.network??'Arbitrum')}})}
-export default function Proposals(){const [error,setError]=useState('');const [rows,setRows]=useState(examples);const [notice,setNotice]=useState('');const [busy,setBusy]=useState('');async function load(){setError('');try{const user=localStorage.getItem('user');let id='demo';try{id=JSON.parse(user||'{}').id||'demo'}catch{};const result=await apiRequest<unknown>(config.endpoints.userProposals,{}, {user_id:id});const normalized=normalize(result);if(normalized.length)setRows(normalized)}catch(e){setError(e instanceof Error?e.message:'No se pudieron cargar las propuestas')}}useEffect(()=>{void load()},[]);async function decide(proposal_id:string,decision:'APPROVE'|'REJECT'){setBusy(proposal_id);setNotice('');try{await apiRequest(config.endpoints.proposalDecide,{method:'POST',body:JSON.stringify({decision,decided_via:'WEB'})},{proposal_id});setRows(current=>current.filter(p=>p.id!==proposal_id));setNotice(decision==='APPROVE'?'Propuesta aprobada.':'Propuesta rechazada.')}catch(e){setNotice(e instanceof Error?e.message:'No se pudo registrar tu decisión.')}finally{setBusy('')}}return <div className="subpage"><div className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/>CENTRO DE DECISIONES</div><h1>Tus <span>propuestas</span></h1><p className="subtitle">Vos decidís qué pasa con cada movimiento.</p></div><button className="button-secondary" onClick={()=>void load()}><RefreshCw size={15}/> Actualizar</button></div>{error&&<div className="inline-error" role="status">No pudimos sincronizar con el backend. Mostramos ejemplos hasta recuperar la conexión.</div>}{notice&&<div className="toast-message" role="status">{notice}</div>}<div className="panel full-proposals"><div className="panel-heading"><div><div className="section-kicker"><Clock3 size={13}/> PENDIENTES</div><h2>Esperando tu aprobación</h2></div><span className="count-badge">{rows.length}</span></div><p>Revisá el destino, la ruta y el motivo de cada operación antes de aprobarla.</p><div className="inbox-list">{rows.length?rows.map(p=><article key={p.id} className="proposal-row"><TokenIcon ticker={p.ticker} chain={p.chain}/><div className="proposal-info"><strong>Pago de servicios <span>· {p.merchant}</span></strong><small>{p.reason}</small><div className="proposal-route"><span><span className="route-dot"/> Ruta sugerida <b>{p.route} · $0.08</b></span><span className="route-direct">Directa <s>$2.40</s></span></div></div><div className="proposal-amount"><strong>{p.amount} <small>{p.ticker}</small></strong><span>Hace unos minutos</span></div><div className="proposal-actions"><Link href={`/approve/${p.id}`} className="approve-button">Revisar</Link><button className="reject-button" disabled={busy===p.id} onClick={()=>void decide(p.id,'REJECT')}>Rechazar</button><button className="approve-button" disabled={busy===p.id} onClick={()=>void decide(p.id,'APPROVE')}>{busy===p.id?'…':'Aprobar'}</button></div><Link href={`/audit/${p.id}`} className="audit-link" aria-label="Ver auditoría"><Fingerprint size={17}/></Link></article>):<div className="empty-state"><span className="empty-check">✓</span><strong>Todo al día</strong><small>No tenés propuestas pendientes.</small></div>}</div></div></div>}
+
+export default function Proposals() {
+  const router = useRouter()
+  const [rows, setRows] = useState<ProposalResponse[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState('')
+
+  const load = useCallback(async () => {
+    const activeUser = getStoredUser()
+    if (!activeUser?.id) {
+      router.replace('/login')
+      return
+    }
+    setLoading(true)
+    setError('')
+    try {
+      const result = await apiRequest<ProposalResponse[]>(
+        config.endpoints.userProposals,
+        {},
+        { user_id: activeUser.id },
+      )
+      setRows(Array.isArray(result) ? result : [])
+    } catch (e) {
+      setError(
+        e instanceof Error
+          ? e.message
+          : 'No se pudieron cargar las propuestas desde el backend.',
+      )
+    } finally {
+      setLoading(false)
+    }
+  }, [router])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  async function decide(proposal_id: string, decision: 'APPROVE' | 'REJECT') {
+    setBusy(proposal_id)
+    setNotice('')
+    setError('')
+    try {
+      const updated = await apiRequest<ProposalResponse>(
+        config.endpoints.proposalDecide,
+        { method: 'POST', body: JSON.stringify({ decision, decided_via: 'WEB_UI' }) },
+        { proposal_id },
+      )
+      setRows((current) => current.map((p) => (p.id === proposal_id ? updated : p)))
+      setNotice(
+        decision === 'APPROVE'
+          ? 'Propuesta aprobada y ejecutada correctamente.'
+          : 'Propuesta rechazada.',
+      )
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No se pudo registrar tu decisión.')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const pendingRows = rows.filter((p) => isActionableStatus(p.status))
+  const resolvedRows = rows.filter((p) => !isActionableStatus(p.status))
+
+  return (
+    <div className="subpage">
+      <div className="welcome-row">
+        <div>
+          <div className="eyebrow">
+            <span className="eyebrow-line" />
+            CENTRO DE DECISIONES
+          </div>
+          <h1>
+            Tus <span>propuestas</span>
+          </h1>
+          <p className="subtitle">Vos decidís qué pasa con cada movimiento.</p>
+        </div>
+        <button className="button-secondary" onClick={() => void load()} disabled={loading}>
+          <RefreshCw size={15} /> {loading ? 'Actualizando…' : 'Actualizar'}
+        </button>
+      </div>
+
+      {error && (
+        <div className="inline-error" role="alert">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="toast-message" role="status">
+          {notice}
+        </div>
+      )}
+
+      <div className="panel full-proposals">
+        <div className="panel-heading">
+          <div>
+            <div className="section-kicker">
+              <Clock3 size={13} /> PENDIENTES
+            </div>
+            <h2>Esperando tu aprobación</h2>
+          </div>
+          <span className="count-badge">{pendingRows.length}</span>
+        </div>
+        <p>Revisá el destino, la ruta y el motivo de cada operación antes de aprobarla.</p>
+
+        <div className="inbox-list">
+          {loading ? (
+            <div className="skeleton-line" />
+          ) : pendingRows.length > 0 ? (
+            pendingRows.map((p) => {
+              const ev = p.normalized_event
+              const feeUsd = computeRouteFeeUsd(p.selected_route)
+              const routeLabel = p.selected_route?.steps?.[0]?.protocol || ev.to_chain
+              return (
+                <article key={p.id} className="proposal-row">
+                  <TokenIcon ticker={ev.from_currency} chain={ev.from_chain} />
+                  <div className="proposal-info">
+                    <strong>
+                      {formatEventTitle(ev.event_type)} <span>· {ev.merchant_or_target}</span>
+                    </strong>
+                    <small>{p.human_explanation || p.rule_evaluation_reason}</small>
+                    <div className="proposal-route">
+                      <span>
+                        <span className="route-dot" /> Ruta sugerida{' '}
+                        <b>
+                          {routeLabel} · ${feeUsd.toFixed(2)}
+                        </b>
+                      </span>
+                      {p.selected_route && (
+                        <span className="route-direct">
+                          Costo {Number(p.selected_route.total_cost_pct).toFixed(2)}%
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="proposal-amount">
+                    <strong>
+                      {Number(ev.amount).toLocaleString('es-AR', { maximumFractionDigits: 2 })}{' '}
+                      <small>{ev.from_currency}</small>
+                    </strong>
+                    <span>{formatRelativeTime(p.created_at)}</span>
+                  </div>
+                  <div className="proposal-actions">
+                    <Link href={`/approve/${p.id}`} className="button-secondary">
+                      Revisar
+                    </Link>
+                    <button
+                      className="reject-button"
+                      disabled={busy === p.id}
+                      onClick={() => void decide(p.id, 'REJECT')}
+                    >
+                      Rechazar
+                    </button>
+                    <button
+                      className="approve-button"
+                      disabled={busy === p.id}
+                      onClick={() => void decide(p.id, 'APPROVE')}
+                    >
+                      {busy === p.id ? '…' : 'Aprobar'}
+                    </button>
+                  </div>
+                  <Link
+                    href={`/audit/${p.id}`}
+                    className="audit-link"
+                    aria-label="Ver auditoría"
+                  >
+                    <Fingerprint size={17} />
+                  </Link>
+                </article>
+              )
+            })
+          ) : (
+            <div className="empty-state" style={{ padding: '24px 0', textAlign: 'center' }}>
+              <strong>Todo al día</strong>
+              <p style={{ color: '#858596', fontSize: 11, marginTop: 6 }}>
+                No tenés propuestas pendientes de aprobación.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {resolvedRows.length > 0 && (
+        <div className="panel full-proposals" style={{ marginTop: 16 }}>
+          <div className="panel-heading">
+            <div>
+              <div className="section-kicker">
+                <Fingerprint size={13} /> HISTORIAL
+              </div>
+              <h2>Propuestas resueltas</h2>
+            </div>
+            <span className="count-badge">{resolvedRows.length}</span>
+          </div>
+          <div className="inbox-list">
+            {resolvedRows.map((p) => {
+              const ev = p.normalized_event
+              const statusInfo = formatProposalStatus(p.status)
+              return (
+                <article key={p.id} className="proposal-row">
+                  <TokenIcon ticker={ev.from_currency} chain={ev.from_chain} />
+                  <div className="proposal-info">
+                    <strong>
+                      {formatEventTitle(ev.event_type)} <span>· {ev.merchant_or_target}</span>
+                    </strong>
+                    <small>{p.human_explanation || p.rule_evaluation_reason}</small>
+                  </div>
+                  <div className="proposal-amount">
+                    <strong>
+                      {Number(ev.amount).toLocaleString('es-AR', { maximumFractionDigits: 2 })}{' '}
+                      <small>{ev.from_currency}</small>
+                    </strong>
+                    <span>{formatRelativeTime(p.created_at)}</span>
+                  </div>
+                  <span className={`status-pill ${statusInfo.tone}`}>{statusInfo.label}</span>
+                  <Link
+                    href={`/audit/${p.id}`}
+                    className="audit-link"
+                    aria-label="Ver auditoría"
+                  >
+                    <Fingerprint size={17} />
+                  </Link>
+                </article>
+              )
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

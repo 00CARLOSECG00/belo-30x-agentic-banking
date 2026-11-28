@@ -23,20 +23,23 @@ from app.core.security import (
 )
 from app.db.repositories import (
     UserAlreadyExistsError,
+    apply_proposal_to_balances,
     create_or_get_user,
     create_proposal,
     create_registered_user,
     get_proposal,
     get_proposal_audit_logs,
+    get_user_balances,
     get_user_by_belotag_or_email,
     get_user_by_id,
     get_user_rules,
+    initialize_user_balances,
     list_user_proposals,
     sanitize_user,
     update_proposal_status,
     upsert_user_rules,
 )
-from app.db.session import is_memory_fallback
+from app.db.session import get_supabase_last_error, is_memory_fallback
 from app.mcp_belo.exceptions import UnauthorizedExecutionError, UnsupportedRouteError
 from app.mcp_belo.schemas.models import RouteOption, RouteStep
 from app.mcp_belo.services.executor import ExecutorService
@@ -52,6 +55,7 @@ from app.schemas.auth import (
     SessionMeResponse,
     UserSessionInfo,
 )
+from app.schemas.balances import UserBalancesResponse
 from app.schemas.events import NormalizedEvent, RawEventInput
 from app.schemas.proposals import HumanDecisionRequest, ProposalCreate, ProposalResponse
 from app.schemas.rules import UserRuleConfig
@@ -69,9 +73,20 @@ app = FastAPI(
     version="1.0.0",
 )
 
+_cors_origins = list(
+    dict.fromkeys(
+        [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            settings.FRONTEND_URL.rstrip("/"),
+        ]
+    )
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -115,6 +130,8 @@ class UserOnboardRequest(BaseModel):
 
 
 class UserOnboardResponse(BaseModel):
+    access_token: str = ""
+    token_type: str = "bearer"
     user: dict[str, Any]
     rules: UserRuleConfig
 
@@ -321,6 +338,7 @@ async def _process_event_pipeline(raw_event: RawEventInput) -> ProcessEventRespo
             signature=approval.signature_hash,
             receipt=receipt,
         )
+        apply_proposal_to_balances(raw_event.user_id, proposal)
         log_step(
             proposal_id=proposal.id,
             user_id=raw_event.user_id,
@@ -344,10 +362,12 @@ async def _process_event_pipeline(raw_event: RawEventInput) -> ProcessEventRespo
 @app.get("/health")
 async def health_check() -> dict[str, Any]:
     """Liveness and runtime configuration summary."""
+    fallback = is_memory_fallback()
     return {
         "status": "ok",
         "service": "belo-30x-agentic-banking",
-        "persistence": "memory_fallback" if is_memory_fallback() else "supabase",
+        "persistence": "memory_fallback" if fallback else "supabase",
+        "persistence_error": get_supabase_last_error() if fallback else None,
         "groq_model": settings.GROQ_MODEL,
         "dry_run": settings.DRY_RUN,
         "mock_mode": settings.MOCK_MODE,
@@ -368,11 +388,13 @@ async def register_user(payload: RegisterRequest) -> AuthResponse:
         )
         user_info = UserSessionInfo.model_validate(sanitize_user(user))
         rules = get_user_rules(user_info.id)
+        balances = initialize_user_balances(user_info.id)
         access_token = create_access_token(user_id=user_info.id, belotag=user_info.belotag)
         return AuthResponse(
             access_token=access_token,
             user=user_info,
             rules=rules,
+            balances=balances,
         )
     except UserAlreadyExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -400,11 +422,13 @@ async def login_user(payload: LoginRequest) -> AuthResponse:
 
     user_info = UserSessionInfo.model_validate(sanitize_user(user_record))
     rules = get_user_rules(user_info.id)
+    balances = get_user_balances(user_info.id)
     access_token = create_access_token(user_id=user_info.id, belotag=user_info.belotag)
     return AuthResponse(
         access_token=access_token,
         user=user_info,
         rules=rules,
+        balances=balances,
     )
 
 
@@ -412,9 +436,10 @@ async def login_user(payload: LoginRequest) -> AuthResponse:
 async def fetch_current_session(
     current_user: UserSessionInfo = Depends(get_current_user),
 ) -> SessionMeResponse:
-    """Return the authenticated user's profile and rules from the Bearer token."""
+    """Return the authenticated user's profile, rules, and balances from the Bearer token."""
     rules = get_user_rules(current_user.id)
-    return SessionMeResponse(user=current_user, rules=rules)
+    balances = get_user_balances(current_user.id)
+    return SessionMeResponse(user=current_user, rules=rules, balances=balances)
 
 
 @app.post("/api/users/onboard", response_model=UserOnboardResponse)
@@ -427,7 +452,14 @@ async def onboard_user(payload: UserOnboardRequest) -> UserOnboardResponse:
             email=payload.email,
         )
         rules = get_user_rules(str(user["id"]))
-        return UserOnboardResponse(user=user, rules=rules)
+        access_token = create_access_token(
+            user_id=str(user["id"]), belotag=str(user["belotag"])
+        )
+        return UserOnboardResponse(
+            access_token=access_token,
+            user=user,
+            rules=rules,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -435,6 +467,12 @@ async def onboard_user(payload: UserOnboardRequest) -> UserOnboardResponse:
         raise HTTPException(
             status_code=500, detail=f"No se pudo completar el onboarding: {exc}"
         ) from exc
+
+
+@app.get("/api/users/{user_id}/balances", response_model=UserBalancesResponse)
+async def fetch_user_balances(user_id: str) -> UserBalancesResponse:
+    """Get real-time persisted asset balances for a user."""
+    return get_user_balances(user_id)
 
 
 @app.get("/api/users/{user_id}/rules", response_model=UserRuleConfig)
@@ -576,6 +614,7 @@ async def decide_proposal(
         signature=approval.signature_hash,
         receipt=receipt,
     )
+    apply_proposal_to_balances(proposal.user_id, updated)
     log_step(
         proposal_id=proposal.id,
         user_id=proposal.user_id,

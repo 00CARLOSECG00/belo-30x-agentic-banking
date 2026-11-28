@@ -6,6 +6,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
+from app.schemas.balances import UserBalancesResponse
 from app.schemas.rules import UserRuleConfig
 
 
@@ -61,6 +62,7 @@ class AuthResponse(BaseModel):
     token_type: Literal["bearer"] = "bearer"
     user: UserSessionInfo
     rules: UserRuleConfig
+    balances: Optional[UserBalancesResponse] = None
 
 
 class SessionMeResponse(BaseModel):
@@ -68,3 +70,4 @@ class SessionMeResponse(BaseModel):
 
     user: UserSessionInfo
     rules: UserRuleConfig
+    balances: Optional[UserBalancesResponse] = None

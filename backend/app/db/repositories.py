@@ -9,11 +9,13 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Literal, Optional
 
 from app.db.session import get_supabase_client, mark_supabase_fallback, memory_store
 from app.mcp_belo.schemas.models import ExecutionReceipt
 from app.schemas.audit import AuditStepEntry
+from app.schemas.balances import AssetBalance, UserBalancesResponse
 from app.schemas.proposals import ProposalCreate, ProposalResponse, ProposalStatus
 from app.schemas.rules import UserRuleConfig
 
@@ -490,3 +492,196 @@ def get_proposal_audit_logs(proposal_id: str) -> list[AuditStepEntry]:
     entries = list(memory_store.audit_logs.get(proposal_id, []))
     entries.sort(key=lambda item: int(item.get("step_order", 0)))
     return [_audit_row_to_model(item) for item in entries]
+
+
+# ---------------------------------------------------------------------------
+# User Balances (Supabase `user_balances` + in-memory fallback)
+# ---------------------------------------------------------------------------
+
+_ARS_PER_USD = Decimal("1200.00")
+
+_ASSET_META: dict[str, tuple[str, Decimal]] = {
+    "USDT": ("Tether", Decimal("1.00")),
+    "USDC": ("USD Coin", Decimal("1.00")),
+    "ARGT": ("Token argentino", (Decimal("1") / _ARS_PER_USD).quantize(Decimal("0.000001"))),
+    "ARS": ("Peso argentino", (Decimal("1") / _ARS_PER_USD).quantize(Decimal("0.000001"))),
+    "MEXT": ("Token mexicano", Decimal("0.055000")),
+    "COLT": ("Token colombiano", Decimal("0.000240")),
+}
+
+_DEFAULT_INITIAL_BALANCES: list[dict[str, Any]] = [
+    {"ticker": "USDT", "chain": "arbitrum", "balance": "1000.00"},
+    {"ticker": "USDC", "chain": "base", "balance": "500.00"},
+    {"ticker": "ARGt", "chain": "polygon", "balance": "250000.00"},
+]
+
+
+def _normalize_ticker(ticker: str) -> str:
+    upper = ticker.strip().upper()
+    if upper == "ARGT":
+        return "ARGt"
+    if upper == "MEXT":
+        return "MEXt"
+    if upper == "COLT":
+        return "COLt"
+    return upper or "USDT"
+
+
+def _rows_to_balances_response(user_id: str, rows: list[dict[str, Any]]) -> UserBalancesResponse:
+    assets: list[AssetBalance] = []
+    total_usd = Decimal("0.00")
+    latest_dt = _utc_now()
+
+    for row in rows:
+        ticker = _normalize_ticker(str(row.get("ticker", "USDT")))
+        chain = str(row.get("chain", "arbitrum")).strip().lower() or "arbitrum"
+        bal = Decimal(str(row.get("balance", "0"))).quantize(Decimal("0.01"))
+        name, usd_rate = _ASSET_META.get(ticker.upper(), (ticker, Decimal("1.00")))
+        usd_value = (bal * usd_rate).quantize(Decimal("0.01"))
+        total_usd += usd_value
+        assets.append(
+            AssetBalance(
+                ticker=ticker,
+                name=name,
+                chain=chain,
+                balance=bal,
+                usd_rate=usd_rate,
+                usd_value=usd_value,
+            )
+        )
+
+    total_ars = (total_usd * _ARS_PER_USD).quantize(Decimal("0.01"))
+    return UserBalancesResponse(
+        user_id=user_id,
+        total_usd=total_usd.quantize(Decimal("0.01")),
+        total_ars=total_ars,
+        ars_per_usd=_ARS_PER_USD,
+        assets=assets,
+        updated_at=latest_dt,
+    )
+
+
+def _persist_balance_row(user_id: str, ticker: str, chain: str, balance: Decimal) -> None:
+    norm_ticker = _normalize_ticker(ticker)
+    norm_chain = chain.strip().lower() or "arbitrum"
+    safe_balance = max(Decimal("0.00"), balance).quantize(Decimal("0.01"))
+    now_iso = _utc_now().isoformat()
+
+    client = get_supabase_client()
+    if client is not None:
+        try:
+            payload = {
+                "user_id": user_id,
+                "ticker": norm_ticker,
+                "chain": norm_chain,
+                "balance": str(safe_balance),
+                "updated_at": now_iso,
+            }
+            client.table("user_balances").upsert(
+                payload, on_conflict="user_id,ticker,chain"
+            ).execute()
+        except Exception as exc:
+            mark_supabase_fallback(exc)
+
+    rows = memory_store.user_balances.setdefault(user_id, [])
+    for row in rows:
+        if (
+            _normalize_ticker(str(row["ticker"])) == norm_ticker
+            and str(row["chain"]).lower() == norm_chain
+        ):
+            row["balance"] = str(safe_balance)
+            row["updated_at"] = now_iso
+            return
+    rows.append(
+        {
+            "user_id": user_id,
+            "ticker": norm_ticker,
+            "chain": norm_chain,
+            "balance": str(safe_balance),
+            "updated_at": now_iso,
+        }
+    )
+
+
+def initialize_user_balances(user_id: str) -> UserBalancesResponse:
+    """Seed default initial balances for a newly created user if none exist."""
+    for item in _DEFAULT_INITIAL_BALANCES:
+        _persist_balance_row(
+            user_id=user_id,
+            ticker=item["ticker"],
+            chain=item["chain"],
+            balance=Decimal(item["balance"]),
+        )
+    return get_user_balances(user_id)
+
+
+def get_user_balances(user_id: str) -> UserBalancesResponse:
+    """Return a user's persisted asset balances, seeding defaults if empty."""
+    client = get_supabase_client()
+    if client is not None:
+        try:
+            res = (
+                client.table("user_balances")
+                .select("*")
+                .eq("user_id", user_id)
+                .execute()
+            )
+            if res.data:
+                memory_store.user_balances[user_id] = list(res.data)
+                return _rows_to_balances_response(user_id, list(res.data))
+            return initialize_user_balances(user_id)
+        except Exception as exc:
+            mark_supabase_fallback(exc)
+
+    rows = memory_store.user_balances.get(user_id)
+    if not rows:
+        return initialize_user_balances(user_id)
+    return _rows_to_balances_response(user_id, rows)
+
+
+def _find_balance(
+    balances: UserBalancesResponse, ticker: str, chain: str
+) -> tuple[Decimal, str]:
+    norm_ticker = _normalize_ticker(ticker)
+    norm_chain = chain.strip().lower() or "arbitrum"
+    for asset in balances.assets:
+        if asset.ticker.upper() == norm_ticker.upper() and asset.chain.lower() == norm_chain:
+            return asset.balance, asset.chain
+    for asset in balances.assets:
+        if asset.ticker.upper() == norm_ticker.upper():
+            return asset.balance, asset.chain
+    return Decimal("0.00"), norm_chain
+
+
+def apply_proposal_to_balances(user_id: str, proposal: ProposalResponse) -> UserBalancesResponse:
+    """Apply an EXECUTED proposal's financial delta to the user's persisted balances."""
+    balances = get_user_balances(user_id)
+    ev = proposal.normalized_event
+    amount = Decimal(str(ev.amount))
+    from_ticker = _normalize_ticker(ev.from_currency)
+    to_ticker = _normalize_ticker(ev.to_currency)
+    from_chain = ev.from_chain.strip().lower() or "arbitrum"
+    to_chain = ev.to_chain.strip().lower() or "arbitrum"
+
+    if ev.event_type == "INCOME_RECEIVED":
+        current, resolved_chain = _find_balance(balances, from_ticker, from_chain)
+        _persist_balance_row(user_id, from_ticker, resolved_chain, current + amount)
+    elif ev.event_type == "PAYMENT":
+        current, resolved_chain = _find_balance(balances, from_ticker, from_chain)
+        _persist_balance_row(user_id, from_ticker, resolved_chain, max(Decimal("0.00"), current - amount))
+    elif ev.event_type in {"SWAP", "BRIDGE", "INVESTMENT", "SAVING"}:
+        src_bal, src_chain = _find_balance(balances, from_ticker, from_chain)
+        _persist_balance_row(user_id, from_ticker, src_chain, max(Decimal("0.00"), src_bal - amount))
+
+        output_amount = (
+            Decimal(str(proposal.selected_route.estimated_output))
+            if proposal.selected_route is not None
+            else amount
+        )
+        dst_bal, dst_chain = _find_balance(balances, to_ticker, to_chain)
+        if from_ticker.upper() == to_ticker.upper() and src_chain == dst_chain:
+            _persist_balance_row(user_id, to_ticker, to_chain, max(Decimal("0.00"), src_bal - amount) + output_amount)
+        else:
+            _persist_balance_row(user_id, to_ticker, dst_chain, dst_bal + output_amount)
+
+    return get_user_balances(user_id)

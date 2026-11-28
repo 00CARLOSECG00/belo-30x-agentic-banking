@@ -1,21 +1,212 @@
 import { config } from '@/config/env'
+import type { UserBalancesResponse, UserRuleConfig, UserSessionInfo } from './types'
 
-export function buildApiUrl(template: string, params: Record<string, string | number> = {}) {
-  const path = template.replace(/\{([^}]+)\}/g, (_, key: string) => encodeURIComponent(String(params[key] ?? '')))
-  return `${config.apiBaseUrl.replace(/\/$/, '')}/${path.replace(/^\//, '')}`
+const TOKEN_KEY = 'token'
+const USER_KEY = 'user'
+const RULES_KEY = 'rules'
+const BALANCES_KEY = 'balances'
+
+export function buildApiUrl(
+  template: string,
+  params: Record<string, string | number> = {},
+  query: Record<string, string | number | boolean | undefined> = {},
+) {
+  const path = template.replace(/\{([^}]+)\}/g, (_, key: string) =>
+    encodeURIComponent(String(params[key] ?? '')),
+  )
+  const base = `${config.apiBaseUrl.replace(/\/$/, '')}/${path.replace(/^\//, '')}`
+  const search = new URLSearchParams()
+  for (const [k, v] of Object.entries(query)) {
+    if (v !== undefined && v !== '') search.set(k, String(v))
+  }
+  const qs = search.toString()
+  return qs ? `${base}?${qs}` : base
 }
 
 export function authHeaders(extra: HeadersInit = {}): HeadersInit {
-  const token = typeof window === 'undefined' ? null : localStorage.getItem('token')
-  return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...extra }
+  const token = typeof window === 'undefined' ? null : localStorage.getItem(TOKEN_KEY)
+  return {
+    'Content-Type': 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...extra,
+  }
 }
 
-export async function apiRequest<T>(template: string, options: RequestInit = {}, params: Record<string, string | number> = {}): Promise<T> {
-  const response = await fetch(buildApiUrl(template, params), { ...options, headers: authHeaders(options.headers) })
+async function parseErrorMessage(response: Response): Promise<string> {
+  const text = await response.text().catch(() => '')
+  if (!text) return `Error ${response.status}: no se pudo completar la solicitud`
+  try {
+    const parsed = JSON.parse(text) as { detail?: unknown; message?: string }
+    if (typeof parsed.detail === 'string') return parsed.detail
+    if (Array.isArray(parsed.detail)) {
+      const msgs = parsed.detail
+        .map((item) =>
+          item && typeof item === 'object' && 'msg' in item ? String((item as { msg: unknown }).msg) : '',
+        )
+        .filter(Boolean)
+      if (msgs.length) return msgs.join('. ')
+    }
+    if (typeof parsed.message === 'string') return parsed.message
+  } catch {
+    // Plain text response
+  }
+  return text
+}
+
+export async function apiRequest<T>(
+  template: string,
+  options: RequestInit = {},
+  params: Record<string, string | number> = {},
+  query: Record<string, string | number | boolean | undefined> = {},
+): Promise<T> {
+  const response = await fetch(buildApiUrl(template, params, query), {
+    ...options,
+    headers: authHeaders(options.headers),
+  })
   if (!response.ok) {
-    const message = await response.text().catch(() => '')
-    throw new Error(message || `Error ${response.status}: no se pudo completar la solicitud`)
+    throw new Error(await parseErrorMessage(response))
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
+}
+
+export function getAccessToken(): string | null {
+  if (typeof window === 'undefined') return null
+  return localStorage.getItem(TOKEN_KEY)
+}
+
+export function saveSession(data: {
+  access_token?: string
+  user: UserSessionInfo
+  rules?: UserRuleConfig
+  balances?: UserBalancesResponse | null
+}) {
+  if (typeof window === 'undefined') return
+  if (data.access_token) localStorage.setItem(TOKEN_KEY, data.access_token)
+  localStorage.setItem(USER_KEY, JSON.stringify(data.user))
+  if (data.rules) localStorage.setItem(RULES_KEY, JSON.stringify(data.rules))
+  if (data.balances) localStorage.setItem(BALANCES_KEY, JSON.stringify(data.balances))
+  window.dispatchEvent(new Event('belo-session-change'))
+}
+
+export function clearSession() {
+  if (typeof window === 'undefined') return
+  localStorage.removeItem(TOKEN_KEY)
+  localStorage.removeItem(USER_KEY)
+  localStorage.removeItem(RULES_KEY)
+  localStorage.removeItem(BALANCES_KEY)
+  window.dispatchEvent(new Event('belo-session-change'))
+}
+
+export function getStoredUser(): UserSessionInfo | null {
+  if (typeof window === 'undefined') return null
+  const raw = localStorage.getItem(USER_KEY)
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as UserSessionInfo | { user?: UserSessionInfo }
+    if ('id' in parsed && typeof parsed.id === 'string') return parsed
+    if ('user' in parsed && parsed.user && typeof parsed.user.id === 'string') return parsed.user
+  } catch {
+    return null
+  }
+  return null
+}
+
+export function getStoredRules(): UserRuleConfig | null {
+  if (typeof window === 'undefined') return null
+  const raw = localStorage.getItem(RULES_KEY)
+  if (!raw) return null
+  try {
+    return JSON.parse(raw) as UserRuleConfig
+  } catch {
+    return null
+  }
+}
+
+export function getStoredBalances(): UserBalancesResponse | null {
+  if (typeof window === 'undefined') return null
+  const raw = localStorage.getItem(BALANCES_KEY)
+  if (!raw) return null
+  try {
+    return JSON.parse(raw) as UserBalancesResponse
+  } catch {
+    return null
+  }
+}
+
+export function formatRelativeTime(iso?: string | null): string {
+  if (!iso) return 'Recién'
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return 'Recién'
+  const diffSec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000))
+  if (diffSec < 60) return 'Hace instantes'
+  const diffMin = Math.floor(diffSec / 60)
+  if (diffMin < 60) return `Hace ${diffMin} min`
+  const diffHr = Math.floor(diffMin / 60)
+  if (diffHr < 24) return `Hace ${diffHr} h`
+  return date.toLocaleDateString('es-AR', { day: '2-digit', month: 'short' })
+}
+
+export function formatDateTime(iso?: string | null): string {
+  if (!iso) return '—'
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  return date.toLocaleString('es-AR', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+}
+
+export function isActionableStatus(status: string): boolean {
+  return status === 'PENDING_APPROVAL' || status === 'SUSPICIOUS_HOLD'
+}
+
+export function formatProposalStatus(status: string): { label: string; tone: 'pending' | 'approved' | 'rejected' } {
+  switch (status) {
+    case 'PENDING_APPROVAL':
+      return { label: 'Pendiente', tone: 'pending' }
+    case 'SUSPICIOUS_HOLD':
+      return { label: 'Revisión de seguridad', tone: 'pending' }
+    case 'EXECUTED':
+      return { label: 'Ejecutada', tone: 'approved' }
+    case 'AUTO_APPROVED':
+      return { label: 'Auto-aprobada', tone: 'approved' }
+    case 'HUMAN_APPROVED':
+      return { label: 'Aprobada', tone: 'approved' }
+    case 'BLOCKED_RULE':
+      return { label: 'Bloqueada por regla', tone: 'rejected' }
+    case 'REJECTED':
+      return { label: 'Rechazada', tone: 'rejected' }
+    case 'FAILED':
+      return { label: 'Fallida', tone: 'rejected' }
+    default:
+      return { label: status, tone: 'pending' }
+  }
+}
+
+export function formatEventTitle(eventType: string): string {
+  switch (eventType) {
+    case 'PAYMENT':
+      return 'Pago'
+    case 'INCOME_RECEIVED':
+      return 'Ingreso recibido'
+    case 'INVESTMENT':
+      return 'Inversión'
+    case 'SAVING':
+      return 'Ahorro'
+    case 'SWAP':
+      return 'Conversión'
+    case 'BRIDGE':
+      return 'Transferencia entre redes'
+    default:
+      return 'Operación'
+  }
+}
+
+export function computeRouteFeeUsd(route?: { steps?: { estimated_fee_usd?: string | number }[] } | null): number {
+  if (!route?.steps?.length) return 0
+  return route.steps.reduce((acc, step) => acc + Number(step.estimated_fee_usd ?? 0), 0)
 }

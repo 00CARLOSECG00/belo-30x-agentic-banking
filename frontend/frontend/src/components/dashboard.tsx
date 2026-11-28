@@ -1,33 +1,634 @@
 'use client'
 
 import Link from 'next/link'
-import { useState } from 'react'
-import { ArrowDownLeft, ArrowRight, ArrowUpRight, BadgeCheck, Check, ChevronRight, CircleHelp, Clock3, Copy, ExternalLink, Fingerprint, LockKeyhole, Plus, Send, Shield, Sparkles, TrendingUp, Wallet, Zap } from 'lucide-react'
+import { useRouter } from 'next/navigation'
+import { useCallback, useEffect, useState } from 'react'
+import {
+  ArrowDownLeft,
+  ArrowRight,
+  ArrowUpRight,
+  BadgeCheck,
+  ChevronRight,
+  CircleHelp,
+  Clock3,
+  Copy,
+  ExternalLink,
+  Fingerprint,
+  LockKeyhole,
+  Plus,
+  Send,
+  Shield,
+  Sparkles,
+  TrendingUp,
+  Wallet,
+  Zap,
+} from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
 import { config } from '@/config/env'
-import { apiRequest } from '@/lib/api'
+import {
+  apiRequest,
+  computeRouteFeeUsd,
+  formatEventTitle,
+  formatProposalStatus,
+  formatRelativeTime,
+  getStoredBalances,
+  getStoredUser,
+  isActionableStatus,
+} from '@/lib/api'
+import type {
+  ProcessEventResponse,
+  ProposalResponse,
+  UserBalancesResponse,
+  UserRuleConfig,
+  UserSessionInfo,
+} from '@/lib/types'
 import { TokenIcon } from './app-shell'
 
-const scenarios = [{id:'income_800_usdt',label:'Recibí $800 USDT',icon:ArrowDownLeft},{id:'subscription_aws_35',label:'AWS · $35',icon:ArrowUpRight},{id:'over_limit_300',label:'Compra $300',icon:Shield},{id:'arbitrage_spike_argt',label:'Oportunidad ARGt',icon:TrendingUp}]
-const proposals = [
- {id:'prop-8392',ticker:'USDT',chain:'arbitrum',amount:'245.00',fiat:'USD',title:'Pago de servicios',merchant:'Netflix',reason:'Dentro de tu presupuesto mensual de suscripciones.',time:'Hace 4 min',route:'Arbitrum',fee:'$0.08',directFee:'$2.40',status:'Pendiente'},
- {id:'prop-8391',ticker:'ARGt',chain:'polygon',amount:'128,500',fiat:'ARS',title:'Compra protegida',merchant:'Mercado Libre',reason:'Comercio confiable · Regla de compras cotidianas.',time:'Hace 18 min',route:'Polygon',fee:'$0.12',directFee:'$1.85',status:'Pendiente'},
+const scenarios = [
+  { id: 'income_800_usdt', label: 'Recibí $800 USDT', icon: ArrowDownLeft },
+  { id: 'subscription_aws_35', label: 'AWS · $35', icon: ArrowUpRight },
+  { id: 'over_limit_300', label: 'Compra $300', icon: Shield },
+  { id: 'arbitrage_spike_argt', label: 'Oportunidad ARGt', icon: TrendingUp },
 ]
+
 export function Dashboard() {
- const [text,setText]=useState(''); const [busy,setBusy]=useState(''); const [notice,setNotice]=useState(''); const [qr,setQr]=useState<string|null>(null)
- async function processEvent(scenario?:string) { setBusy(scenario||'event'); setNotice(''); try { const result= scenario ? await apiRequest<{message?:string}>(config.endpoints.eventsSimulate,{method:'POST'}, {scenario_name:scenario}) : await apiRequest<{message?:string}>(config.endpoints.eventsProcess,{method:'POST',body:JSON.stringify({event:text})}); setNotice(result.message||'Evento enviado. Revisá tus propuestas para continuar.'); setText('') } catch(e) { setNotice(e instanceof Error?e.message:'No se pudo conectar con el backend. Revisá tu conexión.')} finally {setBusy('')} }
- return <div className="dashboard-page"><div className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/>MARTES, 28 DE NOVIEMBRE</div><h1>Hola, <span>$belotag</span> <Sparkles size={22}/></h1><p className="subtitle">Tu dinero, tus reglas. Todo bajo control.</p></div><button className="button-secondary" onClick={()=>{void navigator.clipboard?.writeText('belotag');setNotice('Tu alias se copió al portapapeles.')}}><Copy size={15}/> Copiar alias</button></div>
- <section className="balance-card"><div className="balance-top"><div><span className="muted-label">Tu balance total</span><button className="privacy-toggle" aria-label="Ocultar balance"><Fingerprint size={17}/></button></div><span className="balance-status"><span/> Al día</span></div><div className="balance-amount">$ 2.845.320<span>,50</span><small>ARS</small></div><div className="balance-foot"><span><TrendingUp size={15}/> +8,2% <small>este mes</small></span><div className="balance-actions"><button><ArrowDownLeft size={16}/> Recibir</button><button><Send size={16}/> Enviar</button></div></div><div className="balance-glow"/></section>
- <section className="asset-grid" aria-label="Tus activos"><div className="asset-card"><div className="asset-header"><TokenIcon ticker="USDT" chain="arbitrum"/><span className="asset-change positive">+2,4%</span></div><strong>USDT</strong><small>Tether · Arbitrum</small><div className="asset-value">$ 1.240<span> USD</span></div></div><div className="asset-card"><div className="asset-header"><TokenIcon ticker="USDC" chain="base"/><span className="asset-change positive">+0,8%</span></div><strong>USDC</strong><small>USD Coin · Base</small><div className="asset-value">$ 830<span> USD</span></div></div><div className="asset-card"><div className="asset-header"><TokenIcon ticker="ARGt" chain="polygon"/><span className="asset-change negative">−0,3%</span></div><strong>ARGt</strong><small>Token argentino · Polygon</small><div className="asset-value">$ 775.320<span> ARS</span></div></div><button className="add-asset"><span><Plus size={20}/></span><strong>Agregar activo</strong><small>Conectá una nueva red</small></button></section>
- <div className="dashboard-grid"><section className="panel event-panel"><div className="panel-heading"><div><div className="section-kicker"><Zap size={13}/> ASISTENTE INTELIGENTE</div><h2>¿Qué pasó con tu dinero?</h2><p>Contanos en lenguaje natural y aplicamos tus reglas.</p></div><span className="ai-mark"><Sparkles size={18}/></span></div><form className="event-input" onSubmit={e=>{e.preventDefault();if(text.trim())void processEvent()}}><input aria-label="Describe un evento" placeholder="Ej: Me pagaron $800 en USDT..." value={text} onChange={e=>setText(e.target.value)}/><button aria-label="Procesar evento" disabled={!text.trim()||!!busy}><ArrowRight size={17}/></button></form><div className="quick-label">PROBAR UNA SIMULACIÓN</div><div className="scenario-grid">{scenarios.map(({id,label,icon:Icon})=><button key={id} className="scenario-chip" disabled={!!busy} onClick={()=>void processEvent(id)}><Icon size={15}/>{busy===id?'Enviando…':label}</button>)}</div>{notice&&<div className="toast-message" role="status">{notice}</div>}</section>
- <section className="panel rules-summary"><div className="panel-heading"><div><div className="section-kicker"><Shield size={13}/> TU TRANQUILIDAD</div><h2>Reglas activas</h2></div><Link href="/rules" className="text-link">Ver todas <ChevronRight size={14}/></Link></div><div className="rule-row"><span className="rule-icon purple"><LockKeyhole size={17}/></span><div><strong>Límite por operación</strong><small>Hasta $250 USDT</small></div><span className="switch on"/></div><div className="rule-row"><span className="rule-icon green"><Wallet size={17}/></span><div><strong>Presupuesto mensual</strong><small>$1.200 de $2.000 USD</small></div><span className="switch on"/></div><div className="rule-row"><span className="rule-icon yellow"><BadgeCheck size={17}/></span><div><strong>Comercios confiables</strong><small>5 comercios aprobados</small></div><span className="switch on"/></div><div className="rule-progress"><span style={{width:'60%'}}/></div><div className="rule-progress-caption"><span>Presupuesto usado</span><b>60%</b></div></section></div>
- <section className="panel proposals-panel"><div className="panel-heading"><div><div className="section-kicker"><Clock3 size={13}/> REQUIEREN TU ATENCIÓN</div><h2>Propuestas pendientes <span className="count-badge">2</span></h2></div><Link href="/proposals" className="text-link">Ver todas <ChevronRight size={14}/></Link></div><div className="proposal-list">{proposals.map(p=><ProposalRow key={p.id} proposal={p} onQr={()=>setQr(p.id)} onNotice={setNotice}/>)}</div></section>
- <div className="security-footer"><span><Shield size={14}/> Tus fondos siempre bajo tu control.</span><span><CircleHelp size={14}/> ¿Necesitás ayuda?</span></div>
- {qr&&<div className="modal-backdrop" role="presentation" onClick={()=>setQr(null)}><div className="qr-modal" role="dialog" aria-modal="true" aria-labelledby="qr-title" onClick={e=>e.stopPropagation()}><button className="modal-close" onClick={()=>setQr(null)} aria-label="Cerrar">×</button><span className="qr-icon"><Fingerprint size={23}/></span><h2 id="qr-title">Aprobá desde tu celular</h2><p>Escaneá este código para revisar la operación de forma segura.</p><div className="qr-code"><QRCodeSVG value={`${config.appBaseUrl}/approve/${qr}`} size={172} bgColor="#fff" fgColor="#11111a" level="H" includeMargin/></div><small>El enlace es privado y de un solo uso</small><Link className="text-link" href={`/approve/${qr}`} onClick={()=>setQr(null)}>Abrir aprobación móvil <ExternalLink size={14}/></Link></div></div>}
- </div>
+  const router = useRouter()
+  const [user, setUser] = useState<UserSessionInfo | null>(() => getStoredUser())
+  const [balances, setBalances] = useState<UserBalancesResponse | null>(() => getStoredBalances())
+  const [rules, setRules] = useState<UserRuleConfig | null>(null)
+  const [proposals, setProposals] = useState<ProposalResponse[]>([])
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
+  const [text, setText] = useState('')
+  const [busy, setBusy] = useState('')
+  const [notice, setNotice] = useState('')
+  const [qr, setQr] = useState<string | null>(null)
+  const [hideBalance, setHideBalance] = useState(false)
+
+  const refreshBalances = useCallback(async (userId: string) => {
+    try {
+      const fresh = await apiRequest<UserBalancesResponse>(
+        config.endpoints.userBalances,
+        {},
+        { user_id: userId },
+      )
+      setBalances(fresh)
+      localStorage.setItem('balances', JSON.stringify(fresh))
+    } catch {
+      // Keep current balances if transient error
+    }
+  }, [])
+
+  const loadData = useCallback(async () => {
+    const activeUser = getStoredUser()
+    if (!activeUser?.id) {
+      router.replace('/login')
+      return
+    }
+    setUser(activeUser)
+    setLoading(true)
+    setLoadError('')
+    try {
+      const [fetchedBalances, fetchedRules, fetchedProposals] = await Promise.all([
+        apiRequest<UserBalancesResponse>(
+          config.endpoints.userBalances,
+          {},
+          { user_id: activeUser.id },
+        ),
+        apiRequest<UserRuleConfig>(config.endpoints.userRules, {}, { user_id: activeUser.id }),
+        apiRequest<ProposalResponse[]>(
+          config.endpoints.userProposals,
+          {},
+          { user_id: activeUser.id },
+        ),
+      ])
+      setBalances(fetchedBalances)
+      localStorage.setItem('balances', JSON.stringify(fetchedBalances))
+      setRules(fetchedRules)
+      setProposals(Array.isArray(fetchedProposals) ? fetchedProposals : [])
+    } catch (e) {
+      setLoadError(
+        e instanceof Error
+          ? e.message
+          : 'No se pudo sincronizar con el backend. Revisá que FastAPI esté activo.',
+      )
+    } finally {
+      setLoading(false)
+    }
+  }, [router])
+
+  useEffect(() => {
+    void loadData()
+  }, [loadData])
+
+  async function processEvent(scenario?: string) {
+    const activeUser = user ?? getStoredUser()
+    if (!activeUser?.id) {
+      router.replace('/login')
+      return
+    }
+    setBusy(scenario || 'event')
+    setNotice('')
+    try {
+      const result = scenario
+        ? await apiRequest<ProcessEventResponse>(
+            config.endpoints.eventsSimulate,
+            { method: 'POST' },
+            { scenario_name: scenario },
+            { user_id: activeUser.id },
+          )
+        : await apiRequest<ProcessEventResponse>(config.endpoints.eventsProcess, {
+            method: 'POST',
+            body: JSON.stringify({
+              user_id: activeUser.id,
+              source: 'USER_PROMPT',
+              raw_payload: text.trim(),
+            }),
+          })
+
+      const created = result.proposal
+      setProposals((prev) => [created, ...prev.filter((item) => item.id !== created.id)])
+      await refreshBalances(activeUser.id)
+      setNotice(
+        result.notification?.title
+          ? `${result.notification.title}: ${created.human_explanation}`
+          : created.human_explanation || 'Evento procesado correctamente.',
+      )
+      setText('')
+    } catch (e) {
+      setNotice(
+        e instanceof Error
+          ? e.message
+          : 'No se pudo conectar con el backend. Revisá tu conexión.',
+      )
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const actionableProposals = proposals.filter((p) => isActionableStatus(p.status))
+  const recentProposals =
+    actionableProposals.length > 0 ? actionableProposals : proposals.slice(0, 5)
+
+  const executedSpendUsd = proposals
+    .filter(
+      (p) =>
+        p.status === 'EXECUTED' && p.normalized_event.event_type !== 'INCOME_RECEIVED',
+    )
+    .reduce((acc, p) => acc + Number(p.normalized_event.amount || 0), 0)
+
+  const monthlyBudget = Number(rules?.monthly_budget_usd ?? 1200)
+  const budgetPct = Math.min(100, Math.round((executedSpendUsd / Math.max(monthlyBudget, 1)) * 100))
+
+  const totalArs = Number(balances?.total_ars ?? 0)
+  const totalUsd = Number(balances?.total_usd ?? 0)
+  const [arsInt, arsDec] = totalArs
+    .toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    .split(',')
+
+  const todayLabel = new Date()
+    .toLocaleDateString('es-AR', {
+      weekday: 'long',
+      day: 'numeric',
+      month: 'long',
+    })
+    .toUpperCase()
+
+  const handle = user?.belotag || ''
+
+  return (
+    <div className="dashboard-page">
+      <div className="welcome-row">
+        <div>
+          <div className="eyebrow">
+            <span className="eyebrow-line" />
+            {todayLabel}
+          </div>
+          <h1>
+            Hola, <span>{handle}</span> <Sparkles size={22} />
+          </h1>
+          <p className="subtitle">Tu dinero, tus reglas. Todo bajo control.</p>
+        </div>
+        <button
+          className="button-secondary"
+          onClick={() => {
+            void navigator.clipboard?.writeText(handle)
+            setNotice(`Tu alias ${handle} se copió al portapapeles.`)
+          }}
+        >
+          <Copy size={15} /> Copiar alias
+        </button>
+      </div>
+
+      {loadError && (
+        <div className="inline-error" role="alert">
+          {loadError}
+        </div>
+      )}
+
+      <section className="balance-card">
+        <div className="balance-top">
+          <div>
+            <span className="muted-label">Tu balance total</span>
+            <button
+              className="privacy-toggle"
+              aria-label="Ocultar balance"
+              onClick={() => setHideBalance((v) => !v)}
+            >
+              <Fingerprint size={17} />
+            </button>
+          </div>
+          <span className="balance-status">
+            <span /> {balances ? 'Sincronizado' : 'Cargando'}
+          </span>
+        </div>
+        <div className="balance-amount">
+          {hideBalance ? (
+            '$ •••••••'
+          ) : (
+            <>
+              $ {arsInt}
+              <span>,{arsDec ?? '00'}</span>
+              <small>ARS</small>
+            </>
+          )}
+        </div>
+        <div className="balance-foot">
+          <span>
+            <TrendingUp size={15} />{' '}
+            {hideBalance
+              ? '≈ $ •••• USD'
+              : `≈ $ ${totalUsd.toLocaleString('es-AR', {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })} USD`}{' '}
+            <small>actualizado en tiempo real</small>
+          </span>
+          <div className="balance-actions">
+            <button onClick={() => void processEvent('income_800_usdt')} disabled={!!busy}>
+              <ArrowDownLeft size={16} /> Recibir
+            </button>
+            <Link href="/proposals" className="button-secondary">
+              <Send size={15} /> Propuestas
+            </Link>
+          </div>
+        </div>
+        <div className="balance-glow" />
+      </section>
+
+      <section className="asset-grid" aria-label="Tus activos">
+        {loading && !balances ? (
+          <div className="asset-card">
+            <div className="skeleton-line" style={{ width: '100%' }} />
+            <div className="skeleton-line short" />
+          </div>
+        ) : (
+          (balances?.assets ?? []).map((asset) => {
+            const amountNum = Number(asset.balance)
+            const usdNum = Number(asset.usd_value)
+            const isArsToken = asset.ticker.toUpperCase() === 'ARGT' || asset.ticker.toUpperCase() === 'ARS'
+            return (
+              <div className="asset-card" key={`${asset.ticker}-${asset.chain}`}>
+                <div className="asset-header">
+                  <TokenIcon ticker={asset.ticker} chain={asset.chain} />
+                  <span className="asset-change positive">
+                    ≈ ${usdNum.toLocaleString('es-AR', { maximumFractionDigits: 2 })} USD
+                  </span>
+                </div>
+                <strong>{asset.ticker}</strong>
+                <small>
+                  {asset.name} · {asset.chain[0].toUpperCase() + asset.chain.slice(1)}
+                </small>
+                <div className="asset-value">
+                  {hideBalance
+                    ? '••••'
+                    : isArsToken
+                      ? `$ ${amountNum.toLocaleString('es-AR', { maximumFractionDigits: 0 })}`
+                      : `$ ${amountNum.toLocaleString('es-AR', {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}`}
+                  <span> {isArsToken ? 'ARS' : 'USD'}</span>
+                </div>
+              </div>
+            )
+          })
+        )}
+        <Link href="/rules" className="add-asset">
+          <span>
+            <Plus size={20} />
+          </span>
+          <strong>Configurar redes</strong>
+          <small>{rules?.allowed_chains.join(' · ') || 'arbitrum · base · polygon'}</small>
+        </Link>
+      </section>
+
+      <div className="dashboard-grid">
+        <section className="panel event-panel">
+          <div className="panel-heading">
+            <div>
+              <div className="section-kicker">
+                <Zap size={13} /> ASISTENTE INTELIGENTE
+              </div>
+              <h2>¿Qué pasó con tu dinero?</h2>
+              <p>Contanos en lenguaje natural y aplicamos tus reglas.</p>
+            </div>
+            <span className="ai-mark">
+              <Sparkles size={18} />
+            </span>
+          </div>
+          <form
+            className="event-input"
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (text.trim()) void processEvent()
+            }}
+          >
+            <input
+              aria-label="Describe un evento"
+              placeholder="Ej: Me pagaron 800 USDT de un cliente..."
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+            />
+            <button aria-label="Procesar evento" disabled={!text.trim() || !!busy}>
+              <ArrowRight size={17} />
+            </button>
+          </form>
+          <div className="quick-label">PROBAR UNA SIMULACIÓN</div>
+          <div className="scenario-grid">
+            {scenarios.map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                className="scenario-chip"
+                disabled={!!busy}
+                onClick={() => void processEvent(id)}
+              >
+                <Icon size={15} />
+                {busy === id ? 'Enviando…' : label}
+              </button>
+            ))}
+          </div>
+          {notice && (
+            <div className="toast-message" role="status">
+              {notice}
+            </div>
+          )}
+        </section>
+
+        <section className="panel rules-summary">
+          <div className="panel-heading">
+            <div>
+              <div className="section-kicker">
+                <Shield size={13} /> TU TRANQUILIDAD
+              </div>
+              <h2>Reglas activas</h2>
+            </div>
+            <Link href="/rules" className="text-link">
+              Ver todas <ChevronRight size={14} />
+            </Link>
+          </div>
+          {loading && !rules ? (
+            <div className="skeleton-line" />
+          ) : (
+            <>
+              <div className="rule-row">
+                <span className="rule-icon purple">
+                  <LockKeyhole size={17} />
+                </span>
+                <div>
+                  <strong>Límite por operación</strong>
+                  <small>Hasta ${Number(rules?.max_single_tx_usd ?? 150).toFixed(2)} USD</small>
+                </div>
+                <span className="switch on" />
+              </div>
+              <div className="rule-row">
+                <span className="rule-icon green">
+                  <Wallet size={17} />
+                </span>
+                <div>
+                  <strong>Presupuesto mensual</strong>
+                  <small>
+                    ${executedSpendUsd.toFixed(2)} de ${monthlyBudget.toFixed(2)} USD
+                  </small>
+                </div>
+                <span className="switch on" />
+              </div>
+              <div className="rule-row">
+                <span className="rule-icon yellow">
+                  <BadgeCheck size={17} />
+                </span>
+                <div>
+                  <strong>Comercios confiables</strong>
+                  <small>{rules?.allowed_merchants.length ?? 0} comercios aprobados</small>
+                </div>
+                <span className="switch on" />
+              </div>
+              <div className="rule-progress">
+                <span style={{ width: `${budgetPct}%` }} />
+              </div>
+              <div className="rule-progress-caption">
+                <span>Presupuesto usado</span>
+                <b>{budgetPct}%</b>
+              </div>
+            </>
+          )}
+        </section>
+      </div>
+
+      <section className="panel proposals-panel">
+        <div className="panel-heading">
+          <div>
+            <div className="section-kicker">
+              <Clock3 size={13} />{' '}
+              {actionableProposals.length > 0 ? 'REQUIEREN TU ATENCIÓN' : 'ACTIVIDAD RECIENTE'}
+            </div>
+            <h2>
+              {actionableProposals.length > 0 ? 'Propuestas pendientes' : 'Últimas propuestas'}{' '}
+              <span className="count-badge">{actionableProposals.length}</span>
+            </h2>
+          </div>
+          <Link href="/proposals" className="text-link">
+            Ver todas <ChevronRight size={14} />
+          </Link>
+        </div>
+
+        <div className="proposal-list">
+          {loading ? (
+            <div className="skeleton-line" />
+          ) : recentProposals.length === 0 ? (
+            <div className="empty-state" style={{ padding: '24px 0', textAlign: 'center' }}>
+              <strong>Todavía no hay propuestas</strong>
+              <p style={{ color: '#858596', fontSize: 11, marginTop: 6 }}>
+                Probá una simulación o describí un evento arriba para ver el motor agéntico en acción.
+              </p>
+            </div>
+          ) : (
+            recentProposals.map((p) => (
+              <ProposalRow
+                key={p.id}
+                proposal={p}
+                onQr={() => setQr(p.id)}
+                onDecided={(updated) => {
+                  setProposals((prev) =>
+                    prev.map((item) => (item.id === updated.id ? updated : item)),
+                  )
+                  if (user?.id) void refreshBalances(user.id)
+                }}
+                onNotice={setNotice}
+              />
+            ))
+          )}
+        </div>
+      </section>
+
+      <div className="security-footer">
+        <span>
+          <Shield size={14} /> Tus fondos siempre bajo tu control.
+        </span>
+        <span>
+          <CircleHelp size={14} /> ¿Necesitás ayuda?
+        </span>
+      </div>
+
+      {qr && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setQr(null)}>
+          <div
+            className="qr-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="qr-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button className="modal-close" onClick={() => setQr(null)} aria-label="Cerrar">
+              ×
+            </button>
+            <span className="qr-icon">
+              <Fingerprint size={23} />
+            </span>
+            <h2 id="qr-title">Aprobá desde tu celular</h2>
+            <p>Escaneá este código para revisar la operación de forma segura.</p>
+            <div className="qr-code">
+              <QRCodeSVG
+                value={`${config.appBaseUrl}/approve/${qr}`}
+                size={172}
+                bgColor="#fff"
+                fgColor="#11111a"
+                level="H"
+                includeMargin
+              />
+            </div>
+            <small>El enlace es privado y de un solo uso</small>
+            <Link className="text-link" href={`/approve/${qr}`} onClick={() => setQr(null)}>
+              Abrir aprobación móvil <ExternalLink size={14} />
+            </Link>
+          </div>
+        </div>
+      )}
+    </div>
+  )
 }
-function ProposalRow({proposal:p,onQr,onNotice}:{proposal:typeof proposals[number];onQr:()=>void;onNotice:(s:string)=>void}) {
- const [status,setStatus]=useState(p.status); const [busy,setBusy]=useState(false)
- async function decide(decision:'APPROVE'|'REJECT',via='WEB') {setBusy(true);try{await apiRequest(config.endpoints.proposalDecide,{method:'POST',body:JSON.stringify({decision,decided_via:via})},{proposal_id:p.id});setStatus(decision==='APPROVE'?'Aprobada':'Rechazada');onNotice(decision==='APPROVE'?'Propuesta aprobada con éxito.':'Propuesta rechazada.')}catch(e){onNotice(e instanceof Error?e.message:'No se pudo decidir la propuesta.')}finally{setBusy(false)}}
- return <article className="proposal-row"><TokenIcon ticker={p.ticker} chain={p.chain}/><div className="proposal-info"><strong>{p.title} <span>· {p.merchant}</span></strong><small>{p.reason}</small><div className="proposal-route"><span><span className="route-dot"/> Ruta sugerida <b>{p.route} · {p.fee}</b></span><span className="route-direct">Directa <s>{p.directFee}</s></span></div></div><div className="proposal-amount"><strong>{p.amount} <small>{p.ticker}</small></strong><span>{p.time}</span></div>{status==='Pendiente'?<div className="proposal-actions"><button className="icon-button qr-button" onClick={onQr} aria-label="Mostrar código QR"><Fingerprint size={17}/></button><button className="reject-button" disabled={busy} onClick={()=>void decide('REJECT')}>Rechazar</button><button className="approve-button" disabled={busy} onClick={()=>void decide('APPROVE')}>{busy?'…':'Aprobar'}</button></div>:<span className={`status-pill ${status==='Aprobada'?'approved':'rejected'}`}>{status}</span>}<Link href={`/audit/${p.id}`} className="audit-link" aria-label="Ver auditoría"><ChevronRight size={17}/></Link></article>
+
+function ProposalRow({
+  proposal: p,
+  onQr,
+  onDecided,
+  onNotice,
+}: {
+  proposal: ProposalResponse
+  onQr: () => void
+  onDecided: (updated: ProposalResponse) => void
+  onNotice: (s: string) => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const ev = p.normalized_event
+  const statusInfo = formatProposalStatus(p.status)
+  const actionable = isActionableStatus(p.status)
+  const feeUsd = computeRouteFeeUsd(p.selected_route)
+  const routeLabel = p.selected_route?.steps?.[0]?.protocol || ev.to_chain
+
+  async function decide(decision: 'APPROVE' | 'REJECT') {
+    setBusy(true)
+    try {
+      const updated = await apiRequest<ProposalResponse>(
+        config.endpoints.proposalDecide,
+        {
+          method: 'POST',
+          body: JSON.stringify({ decision, decided_via: 'WEB_UI' }),
+        },
+        { proposal_id: p.id },
+      )
+      onDecided(updated)
+      onNotice(
+        decision === 'APPROVE'
+          ? 'Propuesta aprobada y ejecutada con éxito. Tu balance fue actualizado.'
+          : 'Propuesta rechazada.',
+      )
+    } catch (e) {
+      onNotice(e instanceof Error ? e.message : 'No se pudo decidir la propuesta.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <article className="proposal-row">
+      <TokenIcon ticker={ev.from_currency} chain={ev.from_chain} />
+      <div className="proposal-info">
+        <strong>
+          {formatEventTitle(ev.event_type)} <span>· {ev.merchant_or_target}</span>
+        </strong>
+        <small>{p.human_explanation || p.rule_evaluation_reason}</small>
+        <div className="proposal-route">
+          <span>
+            <span className="route-dot" /> Ruta sugerida{' '}
+            <b>
+              {routeLabel} · ${feeUsd.toFixed(2)}
+            </b>
+          </span>
+          {p.selected_route && (
+            <span className="route-direct">
+              Costo total {Number(p.selected_route.total_cost_pct).toFixed(2)}%
+            </span>
+          )}
+        </div>
+      </div>
+      <div className="proposal-amount">
+        <strong>
+          {Number(ev.amount).toLocaleString('es-AR', { maximumFractionDigits: 2 })}{' '}
+          <small>{ev.from_currency}</small>
+        </strong>
+        <span>{formatRelativeTime(p.created_at)}</span>
+      </div>
+      {actionable ? (
+        <div className="proposal-actions">
+          <button
+            className="icon-button qr-button"
+            onClick={onQr}
+            aria-label="Mostrar código QR"
+          >
+            <Fingerprint size={17} />
+          </button>
+          <button
+            className="reject-button"
+            disabled={busy}
+            onClick={() => void decide('REJECT')}
+          >
+            Rechazar
+          </button>
+          <button
+            className="approve-button"
+            disabled={busy}
+            onClick={() => void decide('APPROVE')}
+          >
+            {busy ? '…' : 'Aprobar'}
+          </button>
+        </div>
+      ) : (
+        <span className={`status-pill ${statusInfo.tone}`}>{statusInfo.label}</span>
+      )}
+      <Link href={`/audit/${p.id}`} className="audit-link" aria-label="Ver auditoría">
+        <ChevronRight size={17} />
+      </Link>
+    </article>
+  )
 }

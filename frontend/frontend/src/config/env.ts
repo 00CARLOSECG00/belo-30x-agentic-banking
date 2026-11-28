@@ -9,6 +9,7 @@ export const config = {
     authLogin: env('NEXT_PUBLIC_API_AUTH_LOGIN', '/api/auth/login'),
     authMe: env('NEXT_PUBLIC_API_AUTH_ME', '/api/auth/me'),
     usersOnboard: env('NEXT_PUBLIC_API_USERS_ONBOARD', '/api/users/onboard'),
+    userBalances: env('NEXT_PUBLIC_API_USER_BALANCES', '/api/users/{user_id}/balances'),
     userRules: env('NEXT_PUBLIC_API_USER_RULES', '/api/users/{user_id}/rules'),
     eventsProcess: env('NEXT_PUBLIC_API_EVENTS_PROCESS', '/api/events/process'),
     eventsSimulate: env('NEXT_PUBLIC_API_EVENTS_SIMULATE', '/api/events/simulate/{scenario_name}'),
