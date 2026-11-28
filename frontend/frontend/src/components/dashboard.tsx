@@ -12,7 +12,9 @@ import {
   CircleHelp,
   Clock3,
   Copy,
+  Download,
   ExternalLink,
+  FileText,
   Fingerprint,
   LockKeyhole,
   Plus,
@@ -28,6 +30,7 @@ import { config } from '@/config/env'
 import {
   apiRequest,
   computeRouteFeeUsd,
+  downloadPdf,
   formatEventTitle,
   formatProposalStatus,
   formatRelativeTime,
@@ -72,6 +75,25 @@ export function Dashboard() {
   const [notice, setNotice] = useState('')
   const [qr, setQr] = useState<string | null>(null)
   const [hideBalance, setHideBalance] = useState(false)
+  const [pdfBusy, setPdfBusy] = useState(false)
+
+  async function handleDownloadSummaryPdf() {
+    const activeUser = user ?? getStoredUser()
+    if (!activeUser?.id) return
+    setPdfBusy(true)
+    setNotice('')
+    try {
+      await downloadPdf(
+        config.endpoints.userSummaryPdf,
+        { user_id: activeUser.id },
+        `belo-resumen-${activeUser.belotag.replace('$', '')}.pdf`,
+      )
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : 'No se pudo generar el resumen PDF.')
+    } finally {
+      setPdfBusy(false)
+    }
+  }
 
   const refreshBalances = useCallback(async (userId: string) => {
     try {
@@ -455,9 +477,19 @@ export function Dashboard() {
               <span className="count-badge">{actionableProposals.length}</span>
             </h2>
           </div>
-          <Link href="/proposals" className="text-link">
-            Ver todas <ChevronRight size={14} />
-          </Link>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <button
+              type="button"
+              className="button-secondary"
+              disabled={pdfBusy}
+              onClick={() => void handleDownloadSummaryPdf()}
+            >
+              <Download size={14} /> {pdfBusy ? 'Generando PDF...' : 'Descargar resumen PDF'}
+            </button>
+            <Link href="/proposals" className="text-link">
+              Ver todas <ChevronRight size={14} />
+            </Link>
+          </div>
         </div>
 
         <div className="proposal-list">
@@ -548,6 +580,7 @@ function ProposalRow({
   onNotice: (s: string) => void
 }) {
   const [busy, setBusy] = useState(false)
+  const [pdfBusy, setPdfBusy] = useState(false)
   const [chosenRoute, setChosenRoute] = useState<RouteOption | null>(p.selected_route ?? null)
   const ev = p.normalized_event
   const statusInfo = formatProposalStatus(p.status)
@@ -589,6 +622,21 @@ function ProposalRow({
       onNotice(e instanceof Error ? e.message : 'No se pudo decidir la propuesta.')
     } finally {
       setBusy(false)
+    }
+  }
+
+  async function handleDownloadAuditPdf() {
+    setPdfBusy(true)
+    try {
+      await downloadPdf(
+        config.endpoints.proposalAuditPdf,
+        { proposal_id: p.id },
+        `belo-auditoria-${p.id.slice(0, 8)}.pdf`,
+      )
+    } catch (e) {
+      onNotice(e instanceof Error ? e.message : 'No se pudo generar el comprobante PDF.')
+    } finally {
+      setPdfBusy(false)
     }
   }
 
@@ -637,6 +685,15 @@ function ProposalRow({
               <Fingerprint size={17} />
             </button>
             <button
+              type="button"
+              className="button-secondary"
+              disabled={pdfBusy}
+              onClick={() => void handleDownloadAuditPdf()}
+              title="Descargar comprobante PDF"
+            >
+              <FileText size={14} /> {pdfBusy ? 'Generando PDF...' : 'Descargar comprobante PDF'}
+            </button>
+            <button
               className="reject-button"
               disabled={busy}
               onClick={() => void decide('REJECT')}
@@ -652,7 +709,18 @@ function ProposalRow({
             </button>
           </div>
         ) : (
-          <span className={`status-pill ${statusInfo.tone}`}>{statusInfo.label}</span>
+          <div className="proposal-actions">
+            <span className={`status-pill ${statusInfo.tone}`}>{statusInfo.label}</span>
+            <button
+              type="button"
+              className="button-secondary"
+              disabled={pdfBusy}
+              onClick={() => void handleDownloadAuditPdf()}
+              title="Descargar comprobante PDF"
+            >
+              <FileText size={14} /> {pdfBusy ? 'Generando PDF...' : 'Descargar comprobante PDF'}
+            </button>
+          </div>
         )}
         <Link href={`/audit/${p.id}`} className="audit-link" aria-label="Ver auditoría">
           <ChevronRight size={17} />

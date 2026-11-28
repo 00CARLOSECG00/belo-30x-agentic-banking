@@ -104,3 +104,5 @@ uvicorn==0.54.0
 web3==8.0.0
 websockets==15.0.1
 yarl==1.25.1
+
+fpdf2>=2.8.2
