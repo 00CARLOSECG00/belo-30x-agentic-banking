@@ -16,6 +16,7 @@ import {
   isActionableStatus,
 } from '@/lib/api'
 import type { ProposalResponse, RouteOption } from '@/lib/types'
+import { CHECK_ALERTS, PROPOSALS_CHANGED } from '@/components/alert-center'
 import { TokenIcon } from '@/components/app-shell'
 import {
   getOutputToken,
@@ -70,14 +71,16 @@ export default function Proposals() {
     }
   }
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (silent = false) => {
     const activeUser = getStoredUser()
     if (!activeUser?.id) {
       router.replace('/login')
       return
     }
-    setLoading(true)
-    setError('')
+    if (!silent) {
+      setLoading(true)
+      setError('')
+    }
     try {
       const result = await apiRequest<ProposalResponse[]>(
         config.endpoints.userProposals,
@@ -98,6 +101,9 @@ export default function Proposals() {
 
   useEffect(() => {
     void load()
+    const refresh = () => void load(true)
+    window.addEventListener(PROPOSALS_CHANGED, refresh)
+    return () => window.removeEventListener(PROPOSALS_CHANGED, refresh)
   }, [load])
 
   async function decide(proposal_id: string, decision: 'APPROVE' | 'REJECT', selectedRouteId?: string) {
@@ -115,6 +121,7 @@ export default function Proposals() {
         { proposal_id },
       )
       setRows((current) => current.map((p) => (p.id === proposal_id ? updated : p)))
+      window.dispatchEvent(new Event(CHECK_ALERTS))
       setNotice(
         decision === 'APPROVE'
           ? 'Propuesta aprobada y ejecutada correctamente.'

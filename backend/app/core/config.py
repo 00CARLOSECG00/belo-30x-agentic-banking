@@ -40,6 +40,16 @@ class Settings(BaseSettings):
     MOCK_MODE: bool = True
     DRY_RUN: bool = True
 
+    # UC3: signed approval links
+    MAGIC_LINK_TTL_MINUTES: int = 15
+
+    # UC10: external alerts. Only the account named in ALERT_BELOTAG is notified.
+    ALERT_BELOTAG: str = ""
+    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_CHAT_ID: str = ""
+    TELEGRAM_POLLING: bool = True
+    ALERT_WEBHOOK_URL: str = ""
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

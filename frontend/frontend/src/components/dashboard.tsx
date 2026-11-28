@@ -39,6 +39,8 @@ import {
   isActionableStatus,
 } from '@/lib/api'
 import type {
+  AlertResponse,
+  MagicLinkResponse,
   ProcessEventResponse,
   ProposalResponse,
   RouteOption,
@@ -46,6 +48,7 @@ import type {
   UserRuleConfig,
   UserSessionInfo,
 } from '@/lib/types'
+import { CHECK_ALERTS, PROPOSALS_CHANGED } from './alert-center'
 import { TokenIcon } from './app-shell'
 import {
   getOutputToken,
@@ -151,6 +154,28 @@ export function Dashboard() {
     void loadData()
   }, [loadData])
 
+  // Refresh without the loading state when something changes elsewhere (Telegram, magic link).
+  useEffect(() => {
+    async function refresh() {
+      const activeUser = getStoredUser()
+      if (!activeUser?.id) return
+      void refreshBalances(activeUser.id)
+      try {
+        const fresh = await apiRequest<ProposalResponse[]>(
+          config.endpoints.userProposals,
+          {},
+          { user_id: activeUser.id },
+        )
+        if (Array.isArray(fresh)) setProposals(fresh)
+      } catch {
+        // Keep the current list if the request fails.
+      }
+    }
+    const run = () => void refresh()
+    window.addEventListener(PROPOSALS_CHANGED, run)
+    return () => window.removeEventListener(PROPOSALS_CHANGED, run)
+  }, [refreshBalances])
+
   async function processEvent(scenario?: string) {
     const activeUser = user ?? getStoredUser()
     if (!activeUser?.id) {
@@ -185,6 +210,7 @@ export function Dashboard() {
           : created.human_explanation || 'Evento procesado correctamente.',
       )
       setText('')
+      window.dispatchEvent(new Event(CHECK_ALERTS))
     } catch (e) {
       setNotice(
         e instanceof Error
@@ -513,6 +539,7 @@ export function Dashboard() {
                     prev.map((item) => (item.id === updated.id ? updated : item)),
                   )
                   if (user?.id) void refreshBalances(user.id)
+                  window.dispatchEvent(new Event(CHECK_ALERTS))
                 }}
                 onNotice={setNotice}
               />
@@ -530,40 +557,118 @@ export function Dashboard() {
         </span>
       </div>
 
-      {qr && (
-        <div className="modal-backdrop" role="presentation" onClick={() => setQr(null)}>
-          <div
-            className="qr-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="qr-title"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <button className="modal-close" onClick={() => setQr(null)} aria-label="Cerrar">
-              ×
-            </button>
-            <span className="qr-icon">
-              <Fingerprint size={23} />
-            </span>
-            <h2 id="qr-title">Aprobá desde tu celular</h2>
-            <p>Escaneá este código para revisar la operación de forma segura.</p>
-            <div className="qr-code">
-              <QRCodeSVG
-                value={`${config.appBaseUrl}/approve/${qr}`}
-                size={172}
-                bgColor="#fff"
-                fgColor="#11111a"
-                level="H"
-                includeMargin
-              />
-            </div>
-            <small>El enlace es privado y de un solo uso</small>
-            <Link className="text-link" href={`/approve/${qr}`} onClick={() => setQr(null)}>
-              Abrir aprobación móvil <ExternalLink size={14} />
-            </Link>
-          </div>
+      {qr && <MagicLinkModal key={qr} proposalId={qr} onClose={() => setQr(null)} />}
+    </div>
+  )
+}
+
+const CHANNEL_NAMES: Record<string, string> = { telegram: 'Telegram', webhook: 'Webhook' }
+const DELIVERY_NAMES: Record<string, string> = {
+  sent: 'enviado',
+  failed: 'falló',
+  skipped: 'omitido por tus reglas',
+  not_configured: 'sin configurar',
+}
+
+function MagicLinkModal({ proposalId, onClose }: { proposalId: string; onClose: () => void }) {
+  const [link, setLink] = useState<MagicLinkResponse | null>(null)
+  const [message, setMessage] = useState('')
+  const [sending, setSending] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    apiRequest<MagicLinkResponse>(
+      config.endpoints.proposalMagicLink,
+      { method: 'POST' },
+      { proposal_id: proposalId },
+    )
+      .then((issued) => {
+        if (active) setLink(issued)
+      })
+      .catch((e) => {
+        if (active) setMessage(e instanceof Error ? e.message : 'No se pudo crear el enlace.')
+      })
+    return () => {
+      active = false
+    }
+  }, [proposalId])
+
+  async function sendAlert() {
+    setSending(true)
+    setMessage('')
+    try {
+      const result = await apiRequest<AlertResponse>(
+        config.endpoints.proposalNotify,
+        { method: 'POST' },
+        { proposal_id: proposalId },
+      )
+      setMessage(
+        Object.entries(result.channels)
+          .map(([name, state]) => `${CHANNEL_NAMES[name] ?? name}: ${DELIVERY_NAMES[state] ?? state}`)
+          .join(' · '),
+      )
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : 'No se pudo enviar el aviso.')
+    } finally {
+      setSending(false)
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation" onClick={onClose}>
+      <div
+        className="qr-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="qr-title"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button className="modal-close" onClick={onClose} aria-label="Cerrar">
+          ×
+        </button>
+        <span className="qr-icon">
+          <Fingerprint size={23} />
+        </span>
+        <h2 id="qr-title">Aprobá desde tu celular</h2>
+        <p>Escaneá este código para aprobar o rechazar sin iniciar sesión.</p>
+        <div className="qr-code">
+          {link ? (
+            <QRCodeSVG
+              value={link.url}
+              size={172}
+              bgColor="#fff"
+              fgColor="#11111a"
+              level="M"
+              includeMargin
+            />
+          ) : (
+            <div className="qr-placeholder">Creando enlace…</div>
+          )}
         </div>
-      )}
+        <small>
+          {link
+            ? `Vence en ${link.ttl_minutes} minutos y sirve para una sola decisión`
+            : 'El enlace es privado y de un solo uso'}
+        </small>
+        <button
+          type="button"
+          className="button-secondary"
+          disabled={sending}
+          onClick={() => void sendAlert()}
+        >
+          <Send size={14} /> {sending ? 'Enviando…' : 'Enviar aviso externo'}
+        </button>
+        {message && (
+          <div className="toast-message" role="status">
+            {message}
+          </div>
+        )}
+        {link && (
+          <a className="text-link" href={link.url} target="_blank" rel="noreferrer">
+            Abrir enlace de aprobación <ExternalLink size={14} />
+          </a>
+        )}
+      </div>
     </div>
   )
 }

@@ -31,7 +31,7 @@ function extractAuditRef(entry: AuditStepEntry, proposal: ProposalResponse | nul
   const txHashes = entry.metadata?.tx_hashes
   if (Array.isArray(txHashes) && txHashes.length > 0) return String(txHashes[0])
   if (entry.metadata?.recommended_route_id) return String(entry.metadata.recommended_route_id)
-  if (entry.metadata?.magic_link) return String(entry.metadata.magic_link)
+  if (entry.metadata?.review_url) return String(entry.metadata.review_url)
   if (entry.stage === 'HUMAN_DECISION' && proposal?.approval_signature) {
     return proposal.approval_signature.slice(0, 18) + '…'
   }
