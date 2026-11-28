@@ -8,7 +8,10 @@ import hmac
 import json
 import secrets
 import time
-from typing import Any
+import uuid
+from typing import Any, Literal
+
+import jwt
 
 from app.core.config import settings
 
@@ -118,5 +121,77 @@ def verify_access_token(
     exp = claims.get("exp")
     if isinstance(exp, (int, float)) and int(time.time()) > int(exp):
         raise ValueError("Tu sesión ha expirado. Inicia sesión nuevamente.")
+
+    return claims
+
+
+MagicLinkAction = Literal["approve", "reject", "decide"]
+
+
+class MagicTokenError(ValueError):
+    """Base error for invalid Magic Link JWT tokens."""
+
+
+class MagicTokenExpiredError(MagicTokenError):
+    """Raised when a Magic Link JWT token has expired."""
+
+
+def create_magic_link_token(
+    proposal_id: str,
+    user_id: str,
+    action: MagicLinkAction = "decide",
+    expires_in_minutes: int | None = None,
+    secret_key: str | None = None,
+) -> str:
+    """Create a short-lived HS256 JWT for one-click email Magic Link approval/rejection."""
+    ttl_minutes = (
+        expires_in_minutes
+        if expires_in_minutes is not None
+        else settings.MAGIC_LINK_TTL_MINUTES
+    )
+    now = int(time.time())
+    payload = {
+        "type": "magic_approval",
+        "proposal_id": proposal_id,
+        "user_id": user_id,
+        "action": action,
+        "jti": str(uuid.uuid4()),
+        "iat": now,
+        "exp": now + max(1, ttl_minutes) * 60,
+    }
+    key = secret_key or settings.APP_SECRET_KEY
+    token = jwt.encode(payload, key, algorithm="HS256")
+    return token if isinstance(token, str) else token.decode("utf-8")
+
+
+def verify_magic_link_token(
+    token: str,
+    secret_key: str | None = None,
+) -> dict[str, Any]:
+    """Decode and validate a Magic Link HS256 JWT token."""
+    if not token or not token.strip():
+        raise MagicTokenError("Token de Magic Link ausente o inválido.")
+
+    key = secret_key or settings.APP_SECRET_KEY
+    try:
+        claims = jwt.decode(token.strip(), key, algorithms=["HS256"])
+    except jwt.ExpiredSignatureError as exc:
+        raise MagicTokenExpiredError(
+            "El enlace mágico ha expirado (validez de 30 minutos). "
+            "Ingresá al dashboard de Belo para revisar la operación."
+        ) from exc
+    except jwt.InvalidTokenError as exc:
+        raise MagicTokenError(
+            "El enlace mágico es inválido o fue alterado."
+        ) from exc
+
+    if (
+        not isinstance(claims, dict)
+        or claims.get("type") != "magic_approval"
+        or not claims.get("proposal_id")
+        or not claims.get("user_id")
+        or claims.get("action") not in {"approve", "reject", "decide"}
+    ):
+        raise MagicTokenError("El token del enlace mágico no tiene permisos válidos.")
 
     return claims
