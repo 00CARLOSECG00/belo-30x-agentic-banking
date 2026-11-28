@@ -107,6 +107,11 @@ export interface RouteOption {
   total_cost_pct: string | number
   estimated_output: string | number
   is_recommended: boolean
+  network?: string
+  estimated_fee_usd?: string | number
+  estimated_time_seconds?: number
+  estimated_time_label?: string
+  output_token?: string
 }
 
 export interface ExecutionReceipt {
@@ -133,6 +138,7 @@ export interface ProposalResponse {
   normalized_event: NormalizedEvent
   selected_route?: RouteOption | null
   alternative_routes: RouteOption[]
+  candidate_routes?: RouteOption[]
   status: ProposalStatus
   approval_mode?: 'AUTO_RULE' | 'HUMAN_APPROVED' | null
   human_explanation: string
@@ -167,6 +173,7 @@ export interface AuditStepEntry {
     | 'RULE_EVALUATED'
     | 'ROUTE_OPTIMIZED'
     | 'NOTIFIED'
+    | 'HUMAN_ROUTE_OVERRIDE'
     | 'HUMAN_DECISION'
     | 'MCP_EXECUTED'
   actor: 'SYSTEM' | 'LLM_AGENT' | 'POLICY_ENGINE' | 'HUMAN' | 'BELO_MCP'

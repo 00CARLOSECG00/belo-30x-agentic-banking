@@ -36,6 +36,7 @@ from app.db.repositories import (
     initialize_user_balances,
     list_user_proposals,
     sanitize_user,
+    update_proposal_selected_route,
     update_proposal_status,
     upsert_user_rules,
 )
@@ -142,9 +143,9 @@ class ProcessEventResponse(BaseModel):
     allocation_breakdown: Optional[dict[str, str]] = None
 
 
-def _build_direct_fallback_route(event: NormalizedEvent) -> RouteOption:
-    """Construct a direct Belo custodial transfer route when no multi-venue swap is needed."""
-    return RouteOption(
+def _build_direct_fallback_routes(event: NormalizedEvent) -> tuple[RouteOption, list[RouteOption]]:
+    """Construct a direct Belo custodial transfer route plus an on-chain comparison alternative."""
+    direct = RouteOption(
         route_id=f"belo_direct_{event.from_currency.lower()}_{event.from_chain}",
         description=(
             f"Transferencia directa de {event.amount} {event.from_currency} "
@@ -168,7 +169,56 @@ def _build_direct_fallback_route(event: NormalizedEvent) -> RouteOption:
         total_cost_pct=Decimal("0.0000"),
         estimated_output=event.amount,
         is_recommended=True,
+        network=event.from_chain,
+        estimated_fee_usd=Decimal("0.00"),
+        estimated_time_seconds=5,
+        estimated_time_label="~5 seg",
+        output_token=event.to_currency,
     )
+
+    onchain_fee = Decimal("0.35")
+    onchain_pct = (
+        ((onchain_fee / event.amount) * Decimal("100")).quantize(Decimal("0.0001"))
+        if event.amount > Decimal("0")
+        else Decimal("0.2500")
+    )
+    onchain_output = max(Decimal("0.00"), (event.amount - onchain_fee).quantize(Decimal("0.01")))
+    onchain_alt = RouteOption(
+        route_id=f"onchain_standard_{event.from_currency.lower()}_{event.from_chain}",
+        description=(
+            f"Transferencia on-chain estándar de {event.amount} {event.from_currency} "
+            f"en {event.from_chain} (gas de red)"
+        ),
+        steps=[
+            RouteStep(
+                step_type="DIRECT_TRANSFER",
+                protocol="Transferencia On-Chain ERC-20",
+                chain=event.from_chain,
+                from_token=event.from_currency,
+                to_token=event.to_currency,
+                estimated_fee_usd=onchain_fee,
+                details={
+                    "merchant_or_target": event.merchant_or_target,
+                    "destination_chain": event.to_chain,
+                    "settlement": "onchain_erc20",
+                },
+            )
+        ],
+        total_cost_pct=onchain_pct,
+        estimated_output=onchain_output,
+        is_recommended=False,
+        network=event.from_chain,
+        estimated_fee_usd=onchain_fee,
+        estimated_time_seconds=18,
+        estimated_time_label="~18 seg",
+        output_token=event.to_currency,
+    )
+    return direct, [onchain_alt]
+
+
+def _build_direct_fallback_route(event: NormalizedEvent) -> RouteOption:
+    """Return only the recommended direct route."""
+    return _build_direct_fallback_routes(event)[0]
 
 
 async def _compute_routes_for_event(
@@ -216,7 +266,7 @@ async def _compute_routes_for_event(
     except Exception as exc:
         logger.warning("Error consultando RoutingService (%s); usando ruta directa Belo.", exc)
 
-    return _build_direct_fallback_route(event), []
+    return _build_direct_fallback_routes(event)
 
 
 async def _process_event_pipeline(raw_event: RawEventInput) -> ProcessEventResponse:
@@ -241,12 +291,16 @@ async def _process_event_pipeline(raw_event: RawEventInput) -> ProcessEventRespo
     )
 
     # 5. Persist proposal
+    candidate_routes = ([recommended_route] if recommended_route is not None else []) + list(
+        alternative_routes
+    )
     proposal = create_proposal(
         ProposalCreate(
             user_id=raw_event.user_id,
             normalized_event=normalized,
             selected_route=recommended_route,
             alternative_routes=alternative_routes,
+            candidate_routes=candidate_routes,
             status=decision.status,
             approval_mode=decision.approval_mode,
             human_explanation=explanation,
@@ -564,31 +618,108 @@ async def decide_proposal(
             ),
         )
 
+    if decision_req.decision == "REJECT":
+        log_step(
+            proposal_id=proposal.id,
+            user_id=proposal.user_id,
+            stage="HUMAN_DECISION",
+            actor="HUMAN",
+            summary=(
+                f"Usuario decidió {decision_req.decision} vía {decision_req.decided_via}."
+                + (f" Comentario: {decision_req.user_comment}" if decision_req.user_comment else "")
+            ),
+            metadata=decision_req.model_dump(mode="json"),
+        )
+        return update_proposal_status(
+            proposal_id=proposal.id,
+            status="REJECTED",
+        )
+
+    # Resolve route to execute (recommended by default, or manually overridden by human)
+    recommended_route_id = proposal.selected_route.route_id if proposal.selected_route else None
+    route_to_execute = proposal.selected_route or _build_direct_fallback_route(
+        proposal.normalized_event
+    )
+    requested_route_id = (decision_req.selected_route_id or "").strip()
+
+    if requested_route_id and requested_route_id != recommended_route_id:
+        all_candidates = list(proposal.candidate_routes or []) + list(proposal.alternative_routes or [])
+        chosen_route = next((r for r in all_candidates if r.route_id == requested_route_id), None)
+        if chosen_route is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"La ruta '{requested_route_id}' no se encontró entre las rutas evaluadas "
+                    f"de la propuesta '{proposal_id}'."
+                ),
+            )
+
+        # Validate chosen route chains against user_rules.allowed_chains
+        rules = get_user_rules(proposal.user_id)
+        allowed_chains = {c.strip().lower() for c in rules.allowed_chains}
+        if allowed_chains:
+            route_chains: set[str] = set()
+            for step in chosen_route.steps:
+                ch = (step.chain or "").strip().lower()
+                if ch and ch != "belo_custodial":
+                    route_chains.add(ch)
+                dest = step.details.get("destination_chain") if isinstance(step.details, dict) else None
+                if isinstance(dest, str) and dest.strip() and dest.strip().lower() != "belo_custodial":
+                    route_chains.add(dest.strip().lower())
+            disallowed = sorted(c for c in route_chains if c not in allowed_chains)
+            if disallowed:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"La ruta '{chosen_route.route_id}' utiliza redes no permitidas por tus reglas: "
+                        f"{', '.join(disallowed)} (permitidas: {', '.join(sorted(allowed_chains))})."
+                    ),
+                )
+
+        # Persist human-selected route before execution and log explicit override
+        proposal = update_proposal_selected_route(proposal.id, chosen_route)
+        route_to_execute = chosen_route
+        log_step(
+            proposal_id=proposal.id,
+            user_id=proposal.user_id,
+            stage="HUMAN_ROUTE_OVERRIDE",
+            actor="HUMAN",
+            summary=(
+                f"Usuario eligió manualmente la ruta alternativa '{chosen_route.route_id}' "
+                f"({chosen_route.network}, costo {chosen_route.total_cost_pct}%) "
+                f"en lugar de la recomendada '{recommended_route_id}'."
+            ),
+            metadata={
+                "previous_route_id": recommended_route_id,
+                "selected_route_id": chosen_route.route_id,
+                "selected_network": chosen_route.network,
+                "selected_fee_usd": str(chosen_route.estimated_fee_usd),
+                "selected_cost_pct": str(chosen_route.total_cost_pct),
+                "selected_output": str(chosen_route.estimated_output),
+                "decided_via": decision_req.decided_via,
+            },
+        )
+
     log_step(
         proposal_id=proposal.id,
         user_id=proposal.user_id,
         stage="HUMAN_DECISION",
         actor="HUMAN",
         summary=(
-            f"Usuario decidió {decision_req.decision} vía {decision_req.decided_via}."
+            f"Usuario decidió {decision_req.decision} vía {decision_req.decided_via} "
+            f"con ruta '{route_to_execute.route_id}'."
             + (f" Comentario: {decision_req.user_comment}" if decision_req.user_comment else "")
         ),
-        metadata=decision_req.model_dump(mode="json"),
+        metadata={
+            **decision_req.model_dump(mode="json"),
+            "executed_route_id": route_to_execute.route_id,
+        },
     )
-
-    if decision_req.decision == "REJECT":
-        return update_proposal_status(
-            proposal_id=proposal.id,
-            status="REJECTED",
-        )
 
     # APPROVE -> sign ValidatedApproval and execute via mcp_belo ExecutorService
     approval = create_validated_approval(
         proposal_id=proposal.id,
         approved_by="HUMAN_APPROVED",
-    )
-    route_to_execute = proposal.selected_route or _build_direct_fallback_route(
-        proposal.normalized_event
     )
 
     try:
@@ -613,6 +744,7 @@ async def decide_proposal(
         approval_mode="HUMAN_APPROVED",
         signature=approval.signature_hash,
         receipt=receipt,
+        selected_route=route_to_execute,
     )
     apply_proposal_to_balances(proposal.user_id, updated)
     log_step(

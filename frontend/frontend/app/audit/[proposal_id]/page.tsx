@@ -14,6 +14,7 @@ const STAGE_LABELS: Record<AuditStepEntry['stage'], string> = {
   ROUTE_OPTIMIZED: 'Ruta optimizada',
   RULE_EVALUATED: 'Reglas determinísticas evaluadas',
   NOTIFIED: 'Notificación y Magic Link',
+  HUMAN_ROUTE_OVERRIDE: 'Cambio manual de ruta',
   HUMAN_DECISION: 'Decisión humana',
   MCP_EXECUTED: 'Ejecución en Belo MCP',
 }

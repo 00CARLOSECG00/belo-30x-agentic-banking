@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .exceptions import (
     McpBeloError,
@@ -124,11 +124,77 @@ class RouteOption(BaseModel):
         default=False,
         description="True for the lowest net-cost route among evaluated options.",
     )
+    network: str = Field(
+        default="",
+        description="Primary execution network or cross-chain path (e.g. 'arbitrum' or 'arbitrum -> base').",
+    )
+    estimated_fee_usd: Decimal = Field(
+        default=Decimal("0.00"),
+        ge=Decimal("0"),
+        description="Aggregated gas + protocol fee across all steps in USD.",
+    )
+    estimated_time_seconds: int = Field(
+        default=0,
+        ge=0,
+        description="Estimated end-to-end settlement time in seconds.",
+    )
+    estimated_time_label: str = Field(
+        default="",
+        description="Human-readable settlement time estimate (e.g. '~12 seg').",
+    )
+    output_token: str = Field(
+        default="",
+        description="Final destination token ticker.",
+    )
 
-    @field_validator("total_cost_pct", "estimated_output", mode="before")
+    @field_validator("total_cost_pct", "estimated_output", "estimated_fee_usd", mode="before")
     @classmethod
     def _ensure_no_float(cls, value: Any) -> Any:
         return _reject_float(value)
+
+    @model_validator(mode="after")
+    def _populate_summary_fields(self) -> "RouteOption":
+        if not self.network and self.steps:
+            chains: list[str] = []
+            for step in self.steps:
+                if step.chain and step.chain not in chains:
+                    chains.append(step.chain)
+                dest = step.details.get("destination_chain") if isinstance(step.details, dict) else None
+                if isinstance(dest, str) and dest and dest not in chains:
+                    chains.append(dest)
+            object.__setattr__(self, "network", " -> ".join(chains) if chains else self.steps[0].chain)
+
+        if self.estimated_fee_usd == Decimal("0.00") and self.steps:
+            total_fee = sum((step.estimated_fee_usd for step in self.steps), Decimal("0.00"))
+            object.__setattr__(self, "estimated_fee_usd", total_fee.quantize(Decimal("0.01")))
+
+        if self.estimated_time_seconds == 0 and self.steps:
+            total_sec = 0
+            for step in self.steps:
+                if step.step_type == "BRIDGE_LZ":
+                    total_sec += 45
+                elif step.step_type == "SWAP_CURVE":
+                    total_sec += 12
+                elif step.step_type == "VAULT_DEPOSIT":
+                    total_sec += 10
+                else:
+                    settlement = step.details.get("settlement") if isinstance(step.details, dict) else None
+                    total_sec += 180 if settlement == "custodial_withdraw" else 5
+            object.__setattr__(self, "estimated_time_seconds", total_sec)
+
+        if not self.estimated_time_label:
+            sec = self.estimated_time_seconds
+            if sec < 60:
+                label = f"~{sec} seg"
+            else:
+                mins = max(1, round(sec / 60))
+                label = f"~{mins} min"
+            object.__setattr__(self, "estimated_time_label", label)
+
+        if not self.output_token and self.steps:
+            object.__setattr__(self, "output_token", self.steps[-1].to_token)
+
+        return self
 
 
 class ValidatedApproval(BaseModel):

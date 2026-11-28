@@ -21,12 +21,20 @@ import {
   formatProposalStatus,
   isActionableStatus,
 } from '@/lib/api'
-import type { ProposalResponse } from '@/lib/types'
+import type { ProposalResponse, RouteOption } from '@/lib/types'
 import { TokenIcon } from '@/components/app-shell'
+import {
+  getOutputToken,
+  getRouteFeeUsd,
+  getRouteProtocolTitle,
+  getRouteTimeLabel,
+  RouteComparison,
+} from '@/components/route-comparison'
 
 export default function Approve() {
   const { proposal_id } = useParams<{ proposal_id: string }>()
   const [proposal, setProposal] = useState<ProposalResponse | null>(null)
+  const [chosenRoute, setChosenRoute] = useState<RouteOption | null>(null)
   const [loading, setLoading] = useState(true)
   const [resultMessage, setResultMessage] = useState('')
   const [resultTone, setResultTone] = useState<'done' | 'cancel'>('done')
@@ -41,6 +49,7 @@ export default function Approve() {
       .then((data) => {
         if (!active) return
         setProposal(data)
+        setChosenRoute(data.selected_route ?? null)
         if (!isActionableStatus(data.status)) {
           const info = formatProposalStatus(data.status)
           setResultMessage(`Estado actual: ${info.label}`)
@@ -62,13 +71,19 @@ export default function Approve() {
     }
   }, [proposal_id])
 
+  const activeRoute = chosenRoute ?? proposal?.selected_route ?? null
+
   async function decide(decision: 'APPROVE' | 'REJECT') {
     setBusy(true)
     setError('')
     try {
+      const payload: Record<string, unknown> = { decision, decided_via: 'MOBILE_LINK' }
+      if (decision === 'APPROVE' && activeRoute?.route_id) {
+        payload.selected_route_id = activeRoute.route_id
+      }
       const updated = await apiRequest<ProposalResponse>(
         config.endpoints.proposalDecide,
-        { method: 'POST', body: JSON.stringify({ decision, decided_via: 'MOBILE_LINK' }) },
+        { method: 'POST', body: JSON.stringify(payload) },
         { proposal_id },
       )
       setProposal(updated)
@@ -87,12 +102,16 @@ export default function Approve() {
   }
 
   const ev = proposal?.normalized_event
-  const feeUsd = computeRouteFeeUsd(proposal?.selected_route)
-  const routeLabel =
-    proposal?.selected_route?.description ||
-    proposal?.selected_route?.steps?.[0]?.protocol ||
-    ev?.to_chain ||
-    'Belo Direct'
+  const feeUsd = activeRoute
+    ? getRouteFeeUsd(activeRoute)
+    : computeRouteFeeUsd(proposal?.selected_route)
+  const routeLabel = activeRoute
+    ? getRouteProtocolTitle(activeRoute)
+    : ev?.to_chain || 'Belo Direct'
+  const timeLabel = activeRoute ? getRouteTimeLabel(activeRoute) : ''
+  const netOut = activeRoute ? Number(activeRoute.estimated_output ?? 0) : null
+  const outToken =
+    activeRoute && ev ? getOutputToken(activeRoute, ev.to_currency) : ev?.to_currency || ''
 
   return (
     <div className="approval-page">
@@ -172,13 +191,25 @@ export default function Approve() {
               <strong>{proposal.rule_evaluation_reason}</strong>
             </div>
             <div className="approval-detail">
-              <span>Ruta sugerida</span>
+              <span>Ruta seleccionada</span>
               <strong>
                 {routeLabel}{' '}
                 <small>
-                  · tarifa estimada ${feeUsd.toFixed(2)}
+                  · tarifa ${feeUsd.toFixed(2)}
+                  {timeLabel ? ` · ${timeLabel}` : ''}
+                  {netOut !== null
+                    ? ` · neto ${netOut.toLocaleString('es-AR', { maximumFractionDigits: 2 })} ${outToken}`
+                    : ''}
                 </small>
               </strong>
+            </div>
+            <div style={{ margin: '12px 0' }}>
+              <RouteComparison
+                proposal={proposal}
+                selectable
+                selectedRouteId={activeRoute?.route_id}
+                onSelectRoute={setChosenRoute}
+              />
             </div>
             <div className="approval-warning">
               <Clock3 size={16} />

@@ -13,7 +13,7 @@ from decimal import Decimal
 from typing import Any, Literal, Optional
 
 from app.db.session import get_supabase_client, mark_supabase_fallback, memory_store
-from app.mcp_belo.schemas.models import ExecutionReceipt
+from app.mcp_belo.schemas.models import ExecutionReceipt, RouteOption
 from app.schemas.audit import AuditStepEntry
 from app.schemas.balances import AssetBalance, UserBalancesResponse
 from app.schemas.proposals import ProposalCreate, ProposalResponse, ProposalStatus
@@ -59,6 +59,7 @@ def _proposal_row_to_model(row: dict[str, Any]) -> ProposalResponse:
             "normalized_event": row["normalized_event"],
             "selected_route": row.get("selected_route"),
             "alternative_routes": row.get("alternative_routes") or [],
+            "candidate_routes": row.get("candidate_routes") or [],
             "status": row["status"],
             "approval_mode": row.get("approval_mode"),
             "human_explanation": row["human_explanation"],
@@ -384,14 +385,49 @@ def create_proposal(proposal: ProposalCreate) -> ProposalResponse:
     return _proposal_row_to_model(row)
 
 
+def update_proposal_selected_route(
+    proposal_id: str,
+    selected_route: RouteOption,
+) -> ProposalResponse:
+    """Persist a human-selected alternative route onto an existing proposal before execution."""
+    existing = get_proposal(proposal_id)
+    if existing is None:
+        raise KeyError(f"Propuesta '{proposal_id}' no encontrada.")
+
+    serialized_route = selected_route.model_dump(mode="json")
+    updates: dict[str, Any] = {"selected_route": serialized_route}
+
+    client = get_supabase_client()
+    if client is not None:
+        try:
+            updated = (
+                client.table("proposals")
+                .update(updates)
+                .eq("id", proposal_id)
+                .execute()
+            )
+            if updated.data:
+                saved_row = updated.data[0]
+                memory_store.proposals[proposal_id] = saved_row
+                return _proposal_row_to_model(saved_row)
+        except Exception as exc:
+            mark_supabase_fallback(exc)
+
+    row = existing.model_dump(mode="json")
+    row.update(updates)
+    memory_store.proposals[proposal_id] = row
+    return _proposal_row_to_model(row)
+
+
 def update_proposal_status(
     proposal_id: str,
     status: ProposalStatus,
     approval_mode: Optional[Literal["AUTO_RULE", "HUMAN_APPROVED"]] = None,
     signature: Optional[str] = None,
     receipt: Optional[ExecutionReceipt] = None,
+    selected_route: Optional[RouteOption] = None,
 ) -> ProposalResponse:
-    """Update status, approval signature, and execution receipt of an existing proposal."""
+    """Update status, approval signature, selected route, and execution receipt of an existing proposal."""
     existing = get_proposal(proposal_id)
     if existing is None:
         raise KeyError(f"Propuesta '{proposal_id}' no encontrada.")
@@ -404,6 +440,8 @@ def update_proposal_status(
         updates["approval_signature"] = signature
     if receipt is not None:
         updates["execution_receipt"] = receipt.model_dump(mode="json")
+    if selected_route is not None:
+        updates["selected_route"] = selected_route.model_dump(mode="json")
     if status in _RESOLVED_STATUSES:
         updates["resolved_at"] = now_iso
 

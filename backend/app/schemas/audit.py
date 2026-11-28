@@ -13,6 +13,7 @@ class AuditStepEntry(BaseModel):
         "RULE_EVALUATED",
         "ROUTE_OPTIMIZED",
         "NOTIFIED",
+        "HUMAN_ROUTE_OVERRIDE",
         "HUMAN_DECISION",
         "MCP_EXECUTED",
     ]
