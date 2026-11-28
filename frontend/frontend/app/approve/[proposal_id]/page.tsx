@@ -24,7 +24,9 @@ import {
   isActionableStatus,
 } from '@/lib/api'
 import type { ProposalResponse, RouteOption } from '@/lib/types'
+import type { SecurityCase } from '@/lib/case-types'
 import { TokenIcon } from '@/components/app-shell'
+import { SecurityCasePanel } from '@/components/security-case'
 import {
   getOutputToken,
   getRouteFeeUsd,
@@ -32,6 +34,7 @@ import {
   getRouteTimeLabel,
   RouteComparison,
 } from '@/components/route-comparison'
+import { SupportEscalation } from '@/components/support-escalation'
 
 // The signed part of a magic link travels after "#t=", so it never reaches server logs.
 function readLinkValue(): string {
@@ -61,6 +64,7 @@ export default function Approve() {
   const [resultTone, setResultTone] = useState<'done' | 'cancel'>('done')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [securityCase, setSecurityCase] = useState<SecurityCase | null>(null)
 
   useEffect(() => {
     const read = () => setLinkValue(readLinkValue())
@@ -77,6 +81,7 @@ export default function Approve() {
     setError('')
     setProposal(null)
     setResultMessage('')
+    setSecurityCase(null)
     apiRequest<ProposalResponse>(
       config.endpoints.proposalDetail,
       { headers: linkHeaders(linkValue) },
@@ -122,6 +127,7 @@ export default function Approve() {
   const expired = access === 'magic_link' && secondsLeft === 0
   const canDecide = access !== 'none' && !expired
   const held = proposal?.status === 'SUSPICIOUS_HOLD'
+  const waitingForCase = held && !securityCase?.can_approve
 
   async function decide(decision: 'APPROVE' | 'REJECT') {
     setBusy(true)
@@ -240,9 +246,16 @@ export default function Approve() {
               <div className="approval-warning held" role="alert">
                 <ShieldAlert size={16} />
                 <span>
-                  Retenida por seguridad. Aprobala solo si reconocés el destino y el monto.
+                  Retenida por seguridad. Para aprobarla hace falta un comprobante que coincida.
                 </span>
               </div>
+            )}
+            {held && canDecide && (
+              <SecurityCasePanel
+                proposalId={proposal.id}
+                linkValue={access === 'magic_link' ? (linkValue ?? '') : ''}
+                onChange={setSecurityCase}
+              />
             )}
             <div className="approval-amount">
               <TokenIcon ticker={ev.from_currency} chain={ev.from_chain} />
@@ -304,10 +317,12 @@ export default function Approve() {
                 </button>
                 <button
                   className="approve-button"
-                  disabled={busy}
+                  disabled={busy || waitingForCase}
+                  title={waitingForCase ? securityCase?.next_step : undefined}
                   onClick={() => void decide('APPROVE')}
                 >
-                  {busy ? 'Procesando…' : 'Aprobar operación'} <ArrowRight size={16} />
+                  {busy ? 'Procesando…' : waitingForCase ? 'Bloqueada' : 'Aprobar operación'}{' '}
+                  <ArrowRight size={16} />
                 </button>
               </div>
             ) : (
@@ -320,6 +335,12 @@ export default function Approve() {
                 {error}
               </p>
             )}
+            <div className="support-flush">
+              <SupportEscalation
+                proposal={proposal}
+                approvalToken={access === 'magic_link' ? (linkValue ?? '') : ''}
+              />
+            </div>
             <div className="approval-safe">
               <LockKeyhole size={13} /> Tu aprobación está protegida con firma criptográfica.
             </div>

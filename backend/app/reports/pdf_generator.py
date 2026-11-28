@@ -15,6 +15,7 @@ from app.schemas.proposals import ProposalResponse
 
 _STAGE_LABELS: dict[str, str] = {
     "EVENT_CAPTURED": "Evento capturado",
+    "PROOF_SUBMITTED": "Comprobante adjuntado",
     "LLM_NORMALIZED": "Normalizacion inteligente",
     "ROUTE_OPTIMIZED": "Ruta optimizada",
     "RULE_EVALUATED": "Reglas evaluadas",
@@ -22,6 +23,7 @@ _STAGE_LABELS: dict[str, str] = {
     "HUMAN_ROUTE_OVERRIDE": "Cambio manual de ruta",
     "HUMAN_DECISION": "Decision humana",
     "MCP_EXECUTED": "Ejecucion en Belo MCP",
+    "ESCALATED_TO_SUPPORT": "Escalado a Soporte Belo",
 }
 
 _STATUS_LABELS: dict[str, str] = {

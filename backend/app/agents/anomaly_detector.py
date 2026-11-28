@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Optional
 
 from app.schemas.events import NormalizedEvent
 from app.schemas.rules import UserRuleConfig
@@ -31,8 +32,12 @@ _HIGH_RISK_KEYWORDS: tuple[str, ...] = (
 def detect_anomaly(
     event: NormalizedEvent,
     rules: UserRuleConfig,
+    amount_usd: Optional[Decimal] = None,
 ) -> tuple[bool, str]:
     """Evaluate whether a NormalizedEvent exhibits suspicious/anomalous behavior.
+
+    ``amount_usd`` es el monto ya convertido a USD. Si es None (sin precio), se omiten
+    las reglas por monto y solo aplican las de destino/red/confianza.
 
     Returns:
         (is_suspicious, reason): ``reason`` is empty when not suspicious.
@@ -55,10 +60,10 @@ def detect_anomaly(
 
     # 2. Extreme amount exceeding anomaly threshold (multiplier * 150 USD baseline)
     anomaly_limit = rules.anomaly_threshold_multiplier * _BASELINE_TX_USD
-    if event.amount > anomaly_limit:
+    if amount_usd is not None and amount_usd > anomaly_limit:
         return (
             True,
-            f"Retención por anomalía: el monto ({event.amount} {event.from_currency}) supera "
+            f"Retención por anomalía: el monto ({event.amount} {event.from_currency} ≈ {amount_usd} USD) supera "
             f"el umbral de seguridad de {anomaly_limit:.2f} USD "
             f"({rules.anomaly_threshold_multiplier}x el monto base de 150 USD).",
         )
@@ -75,7 +80,7 @@ def detect_anomaly(
 
     if (
         from_chain not in allowed_chains_lower or to_chain not in allowed_chains_lower
-    ) and event.amount > rules.max_single_tx_usd:
+    ) and amount_usd is not None and amount_usd > rules.max_single_tx_usd:
         return (
             True,
             f"Retención por anomalía: operación elevada ({event.amount} {event.from_currency}) "
@@ -87,7 +92,11 @@ def detect_anomaly(
         kw in merchant_lower for kw in _TRUSTED_DEFI_KEYWORDS
     )
     elevated_unknown_threshold = rules.max_single_tx_usd * Decimal("2")
-    if not is_known_merchant and event.amount > elevated_unknown_threshold:
+    if (
+        not is_known_merchant
+        and amount_usd is not None
+        and amount_usd > elevated_unknown_threshold
+    ):
         return (
             True,
             f"Retención por anomalía: comercio desconocido '{event.merchant_or_target}' "

@@ -806,13 +806,19 @@ function ProposalRow({
             >
               Rechazar
             </button>
-            <button
-              className="approve-button"
-              disabled={busy}
-              onClick={() => void decide('APPROVE')}
-            >
-              {busy ? '…' : 'Aprobar'}
-            </button>
+            {p.status === 'SUSPICIOUS_HOLD' ? (
+              <Link href={`/approve/${p.id}`} className="approve-button">
+                Revisar caso
+              </Link>
+            ) : (
+              <button
+                className="approve-button"
+                disabled={busy}
+                onClick={() => void decide('APPROVE')}
+              >
+                {busy ? '…' : 'Aprobar'}
+              </button>
+            )}
           </div>
         ) : (
           <div className="proposal-actions">

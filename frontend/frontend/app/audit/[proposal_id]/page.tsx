@@ -10,6 +10,7 @@ import type { AuditStepEntry, ProposalResponse } from '@/lib/types'
 
 const STAGE_LABELS: Record<AuditStepEntry['stage'], string> = {
   EVENT_CAPTURED: 'Evento capturado',
+  PROOF_SUBMITTED: 'Comprobante adjuntado',
   LLM_NORMALIZED: 'Normalización inteligente',
   ROUTE_OPTIMIZED: 'Ruta optimizada',
   RULE_EVALUATED: 'Reglas determinísticas evaluadas',
@@ -17,6 +18,7 @@ const STAGE_LABELS: Record<AuditStepEntry['stage'], string> = {
   HUMAN_ROUTE_OVERRIDE: 'Cambio manual de ruta',
   HUMAN_DECISION: 'Decisión humana',
   MCP_EXECUTED: 'Ejecución en Belo MCP',
+  ESCALATED_TO_SUPPORT: 'Escalado a Soporte Belo',
 }
 
 const ACTOR_LABELS: Record<AuditStepEntry['actor'], string> = {
@@ -25,6 +27,7 @@ const ACTOR_LABELS: Record<AuditStepEntry['actor'], string> = {
   POLICY_ENGINE: 'Motor de Políticas',
   HUMAN: 'Usuario',
   BELO_MCP: 'Belo MCP Executor',
+  COMPLIANCE: 'Soporte / Compliance Belo',
 }
 
 function extractAuditRef(entry: AuditStepEntry, proposal: ProposalResponse | null): string {

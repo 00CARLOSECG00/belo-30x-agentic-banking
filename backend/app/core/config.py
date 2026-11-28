@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     TELEGRAM_POLLING: bool = True
     ALERT_WEBHOOK_URL: str = ""
 
+    # UC11: where proofs are kept (default backend/var/proofs).
+    PROOFS_DIR: str = ""
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

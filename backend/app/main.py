@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from app.agents.event_normalizer import normalize_event
 from app.agents.explainer import generate_explanation
 from app.audit.logger import log_step
+from app.cases.router import approval_block_reason, build_case_router
 from app.core.config import settings
 from app.core.security import (
     MagicTokenError,
@@ -66,7 +67,8 @@ from app.notifications.magic_link import (
     verify_magic_token,
 )
 from app.policy.approvals import create_validated_approval
-from app.policy.engine import PolicyDecision, PolicyEngine
+from app.policy.engine import OUTFLOW_EVENT_TYPES, PolicyContext, PolicyDecision, PolicyEngine
+from app.policy.fx import get_usd_rate
 from app.reports.pdf_generator import (
     generate_proposal_audit_pdf,
     generate_user_summary_pdf,
@@ -89,7 +91,14 @@ from app.schemas.proposals import (
     ProposalResponse,
 )
 from app.schemas.rules import UserRuleConfig
+from app.schemas.support import EscalationRequest, EscalationResponse, SupportTicket
 from app.simulator.event_generator import build_scenario_event, list_scenarios
+from app.support.tickets import (
+    ESCALATABLE_STATUSES,
+    build_ticket,
+    get_support_ticket,
+    ticket_to_metadata,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -167,6 +176,20 @@ def get_current_user(
             detail="La sesión ya no es válida porque el usuario no existe.",
         )
     return UserSessionInfo.model_validate(sanitize_user(user))
+
+
+def get_optional_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> Optional[UserSessionInfo]:
+    """Validate the session only when a Bearer token is sent.
+
+    Approval surfaces reached through a Magic Link have no session, so endpoints shared
+    between the web app and the mobile link accept anonymous callers, but still reject a
+    token that is present and invalid.
+    """
+    if credentials is None:
+        return None
+    return get_current_user(credentials)
 
 
 class UserOnboardRequest(BaseModel):
@@ -432,6 +455,51 @@ async def _compute_routes_for_event(
     return _build_direct_fallback_routes(event)
 
 
+_SPENT_STATUSES = {"AUTO_APPROVED", "HUMAN_APPROVED", "EXECUTED"}
+
+
+async def _build_policy_context(user_id: str) -> PolicyContext:
+    """Gasto del mes (USD) y saldo actual (USD) para las reglas acumuladas del Policy Engine.
+
+    Si algo falla devuelve None en ese campo y el motor omite la regla correspondiente.
+    """
+    balance_usd = None
+    try:
+        balance_usd = get_user_balances(user_id).total_usd
+    except Exception as exc:
+        logger.warning("No pude leer saldos de %s para la reserva mínima (%s).", user_id, exc)
+
+    month_spent_usd = None
+    try:
+        now = datetime.now(timezone.utc)
+        rates: dict[str, Decimal | None] = {}
+        total = Decimal("0")
+        for proposal in list_user_proposals(user_id):
+            created = proposal.created_at
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            event = proposal.normalized_event
+            if (
+                proposal.status not in _SPENT_STATUSES
+                or event.event_type not in OUTFLOW_EVENT_TYPES
+                or (created.year, created.month) != (now.year, now.month)
+            ):
+                continue
+            currency = event.from_currency
+            if currency not in rates:
+                rates[currency] = await get_usd_rate(currency)
+            rate = rates[currency]
+            if rate is None:
+                # Sin precio no se puede sumar con certeza: se omite la regla de presupuesto.
+                raise ValueError(f"sin precio USD para {currency}")
+            total += event.amount * rate
+        month_spent_usd = total.quantize(Decimal("0.01"))
+    except Exception as exc:
+        logger.warning("No pude calcular el gasto del mes de %s (%s).", user_id, exc)
+
+    return PolicyContext(month_spent_usd=month_spent_usd, balance_usd=balance_usd)
+
+
 async def _process_event_pipeline(
     raw_event: RawEventInput,
     by_owner: bool = True,
@@ -446,7 +514,11 @@ async def _process_event_pipeline(
     recommended_route, alternative_routes = await _compute_routes_for_event(normalized, rules)
 
     # 3. Deterministic policy evaluation (NEVER delegated to LLM)
-    decision: PolicyDecision = PolicyEngine.evaluate(normalized, rules)
+    usd_rate = await get_usd_rate(normalized.from_currency)
+    policy_context = await _build_policy_context(raw_event.user_id)
+    decision: PolicyDecision = PolicyEngine.evaluate(
+        normalized, rules, usd_rate=usd_rate, context=policy_context
+    )
 
     # Events received without a session never execute on their own.
     if not by_owner and decision.status == "AUTO_APPROVED":
@@ -745,8 +817,16 @@ async def fetch_user_balances(user_id: str) -> UserBalancesResponse:
 
 
 @app.get("/api/users/{user_id}/rules", response_model=UserRuleConfig)
-async def fetch_user_rules(user_id: str) -> UserRuleConfig:
+async def fetch_user_rules(
+    user_id: str,
+    current_user: UserSessionInfo = Depends(get_current_user),
+) -> UserRuleConfig:
     """Get deterministic financial rules for a user."""
+    if user_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="No tienes permiso para consultar las reglas de otro usuario.",
+        )
     return get_user_rules(user_id)
 
 
@@ -981,6 +1061,12 @@ async def _apply_decision(
     auth_method: AuthMethod,
 ) -> ProposalResponse:
     proposal_id = proposal.id
+
+    # UC11: a held operation needs a matching proof (or support) before it can be approved.
+    if decision_req.decision == "APPROVE":
+        blocked = approval_block_reason(proposal)
+        if blocked:
+            raise HTTPException(status_code=409, detail=blocked)
 
     if decision_req.decision == "REJECT":
         log_step(
@@ -1234,6 +1320,85 @@ async def fetch_proposal_audit(proposal_id: str) -> list[AuditStepEntry]:
     return get_proposal_audit_logs(proposal_id)
 
 
+@app.post("/api/proposals/{proposal_id}/escalate", response_model=EscalationResponse)
+async def escalate_proposal_to_support(
+    proposal_id: str,
+    payload: EscalationRequest | None = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    x_approval_token: Optional[str] = Header(default=None),
+) -> EscalationResponse:
+    """UC12: open a simulated Belo Support review ticket when the risk persists."""
+    proposal = get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(
+            status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
+        )
+    _authorize_decision(proposal, credentials, x_approval_token, "APPROVE")
+    if proposal.status not in ESCALATABLE_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Solo se escalan operaciones con riesgo persistente "
+                f"({', '.join(sorted(ESCALATABLE_STATUSES))}); "
+                f"esta propuesta está en estado '{proposal.status}'."
+            ),
+        )
+
+    existing = get_support_ticket(proposal_id)
+    if existing is not None:
+        return EscalationResponse(
+            ticket=existing,
+            already_escalated=True,
+            message=(
+                f"Esta operación ya tiene el ticket {existing.ticket_id} "
+                "abierto en Soporte Belo."
+            ),
+        )
+
+    user_comment = payload.user_comment if payload is not None else None
+    ticket = build_ticket(proposal, user_comment=user_comment)
+    log_step(
+        proposal_id=proposal.id,
+        user_id=proposal.user_id,
+        stage="ESCALATED_TO_SUPPORT",
+        actor="COMPLIANCE",
+        summary=(
+            f"Ticket {ticket.ticket_id} abierto en Soporte Belo (riesgo {ticket.risk_level}, "
+            f"estado {ticket.status}). {ticket.case_summary}"
+        ),
+        metadata=ticket_to_metadata(ticket),
+    )
+    logger.info(
+        "UC12: proposal %s escalated to Belo Support as ticket %s",
+        proposal.id,
+        ticket.ticket_id,
+    )
+    return EscalationResponse(
+        ticket=ticket,
+        already_escalated=False,
+        message=(
+            f"Ticket {ticket.ticket_id} creado. Soporte Belo revisará el caso en "
+            f"hasta {ticket.sla_hours} horas hábiles."
+        ),
+    )
+
+
+@app.get("/api/proposals/{proposal_id}/support-ticket", response_model=Optional[SupportTicket])
+async def fetch_support_ticket(
+    proposal_id: str,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    x_approval_token: Optional[str] = Header(default=None),
+) -> Optional[SupportTicket]:
+    """UC12: return the simulated support ticket of a proposal, or null if never escalated."""
+    proposal = get_proposal(proposal_id)
+    if proposal is None:
+        raise HTTPException(
+            status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
+        )
+    _authorize_decision(proposal, credentials, x_approval_token, "APPROVE")
+    return get_support_ticket(proposal_id)
+
+
 @app.get("/api/proposals/{proposal_id}/audit-pdf")
 async def download_proposal_audit_pdf(
     proposal_id: str,
@@ -1286,6 +1451,10 @@ async def download_user_summary_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# UC11: proof of support for held operations.
+app.include_router(build_case_router(_authorize_decision))
 
 
 if __name__ == "__main__":

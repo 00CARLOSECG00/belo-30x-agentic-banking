@@ -25,6 +25,7 @@ import {
   getRouteTimeLabel,
   RouteComparison,
 } from '@/components/route-comparison'
+import { SupportEscalation } from '@/components/support-escalation'
 
 export default function Proposals() {
   const router = useRouter()
@@ -254,9 +255,11 @@ export default function Proposals() {
                         <FileText size={14} />{' '}
                         {pdfBusyId === p.id ? 'Generando PDF...' : 'Descargar comprobante PDF'}
                       </button>
-                      <Link href={`/approve/${p.id}`} className="button-secondary">
-                        Revisar
-                      </Link>
+                      {p.status !== 'SUSPICIOUS_HOLD' && (
+                        <Link href={`/approve/${p.id}`} className="button-secondary">
+                          Revisar
+                        </Link>
+                      )}
                       <button
                         className="reject-button"
                         disabled={busy === p.id}
@@ -264,13 +267,19 @@ export default function Proposals() {
                       >
                         Rechazar
                       </button>
-                      <button
-                        className="approve-button"
-                        disabled={busy === p.id}
-                        onClick={() => void decide(p.id, 'APPROVE', activeRoute?.route_id)}
-                      >
-                        {busy === p.id ? '…' : 'Aprobar'}
-                      </button>
+                      {p.status === 'SUSPICIOUS_HOLD' ? (
+                        <Link href={`/approve/${p.id}`} className="approve-button">
+                          Revisar caso
+                        </Link>
+                      ) : (
+                        <button
+                          className="approve-button"
+                          disabled={busy === p.id}
+                          onClick={() => void decide(p.id, 'APPROVE', activeRoute?.route_id)}
+                        >
+                          {busy === p.id ? '…' : 'Aprobar'}
+                        </button>
+                      )}
                     </div>
                     <Link
                       href={`/audit/${p.id}`}
@@ -288,6 +297,7 @@ export default function Proposals() {
                       setSelectedRoutes((prev) => ({ ...prev, [p.id]: route }))
                     }
                   />
+                  <SupportEscalation proposal={p} />
                 </div>
               )
             })
@@ -355,6 +365,7 @@ export default function Proposals() {
                     </Link>
                   </article>
                   <RouteComparison proposal={p} />
+                  <SupportEscalation proposal={p} />
                 </div>
               )
             })}
