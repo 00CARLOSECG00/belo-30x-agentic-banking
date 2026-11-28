@@ -11,6 +11,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 from app.agents.anomaly_detector import detect_anomaly
+from app.policy.fx import format_amount, is_usd_pegged, to_usd
 from app.schemas.events import NormalizedEvent
 from app.schemas.proposals import ProposalStatus
 from app.schemas.rules import UserRuleConfig
@@ -29,16 +30,42 @@ class PolicyDecision(BaseModel):
         default=None,
         description="Calculated income split when INCOME_RECEIVED triggers allocation.",
     )
+    amount_usd: Optional[Decimal] = Field(
+        default=None,
+        description="Monto del evento convertido a USD con el que se evaluaron los límites.",
+    )
 
 
 class PolicyEngine:
     """Evaluates a NormalizedEvent against UserRuleConfig in strict deterministic order."""
 
     @staticmethod
-    def evaluate(event: NormalizedEvent, rules: UserRuleConfig) -> PolicyDecision:
-        """Apply hard financial guardrails in strict priority order."""
+    def evaluate(
+        event: NormalizedEvent,
+        rules: UserRuleConfig,
+        usd_rate: Optional[Decimal] = None,
+    ) -> PolicyDecision:
+        """Apply hard financial guardrails in strict priority order.
+
+        ``usd_rate`` = USD por 1 unidad de ``event.from_currency`` (ver app.policy.fx.get_usd_rate).
+        Los límites de las reglas están en USD, así que todo se compara contra ``amount_usd``.
+        """
+        if usd_rate is None and is_usd_pegged(event.from_currency):
+            usd_rate = Decimal("1")
+        amount_usd = to_usd(event.amount, usd_rate)
+        decision = PolicyEngine._evaluate(event, rules, amount_usd)
+        return decision.model_copy(update={"amount_usd": amount_usd})
+
+    @staticmethod
+    def _evaluate(
+        event: NormalizedEvent,
+        rules: UserRuleConfig,
+        amount_usd: Optional[Decimal],
+    ) -> PolicyDecision:
+        amount_label = format_amount(event.amount, event.from_currency, amount_usd)
+
         # 1. Anomaly detection -> SUSPICIOUS_HOLD
-        is_suspicious, anomaly_reason = detect_anomaly(event, rules)
+        is_suspicious, anomaly_reason = detect_anomaly(event, rules, amount_usd)
         if is_suspicious:
             return PolicyDecision(
                 status="SUSPICIOUS_HOLD",
@@ -46,13 +73,29 @@ class PolicyEngine:
                 reason=anomaly_reason,
             )
 
+        # 1b. Sin precio no hay forma segura de aplicar límites en USD -> humano decide
+        if event.event_type != "INCOME_RECEIVED" and amount_usd is None:
+            return PolicyDecision(
+                status="PENDING_APPROVAL",
+                approval_mode=None,
+                reason=(
+                    f"No pude obtener el precio de {event.from_currency} en USD para validar "
+                    f"tus límites con {event.amount} {event.from_currency}; "
+                    "por seguridad requiere tu aprobación."
+                ),
+            )
+
         # 2. Hard single-transaction limit (applies to outgoing operations, not incoming deposits)
-        if event.event_type != "INCOME_RECEIVED" and event.amount > rules.max_single_tx_usd:
+        if (
+            event.event_type != "INCOME_RECEIVED"
+            and amount_usd is not None
+            and amount_usd > rules.max_single_tx_usd
+        ):
             return PolicyDecision(
                 status="BLOCKED_RULE",
                 approval_mode=None,
                 reason=(
-                    f"Operación bloqueada: el monto de {event.amount} {event.from_currency} "
+                    f"Operación bloqueada: el monto de {amount_label} "
                     f"supera tu límite máximo por transacción de {rules.max_single_tx_usd} USD."
                 ),
             )
@@ -110,7 +153,8 @@ class PolicyEngine:
         allowed_merchants = {m.strip().lower() for m in rules.allowed_merchants}
         if (
             event.is_recurring
-            and event.amount <= rules.auto_approve_recurring_under_usd
+            and amount_usd is not None
+            and amount_usd <= rules.auto_approve_recurring_under_usd
             and event.merchant_or_target.strip().lower() in allowed_merchants
         ):
             return PolicyDecision(
@@ -118,7 +162,7 @@ class PolicyEngine:
                 approval_mode="AUTO_RULE",
                 reason=(
                     f"Auto-aprobado por regla determinística: pago recurrente a comercio confiable "
-                    f"'{event.merchant_or_target}' ({event.amount} {event.from_currency} <= "
+                    f"'{event.merchant_or_target}' ({amount_label} <= "
                     f"tope automático de {rules.auto_approve_recurring_under_usd} USD)."
                 ),
             )
@@ -157,7 +201,7 @@ class PolicyEngine:
             status="PENDING_APPROVAL",
             approval_mode=None,
             reason=(
-                f"Operación dentro de límites ({event.amount} {event.from_currency} <= "
+                f"Operación dentro de límites ({amount_label} <= "
                 f"{rules.max_single_tx_usd} USD), pero no es recurrente pre-autorizada; "
                 "requiere confirmación humana."
             ),

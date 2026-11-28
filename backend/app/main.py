@@ -48,6 +48,7 @@ from app.mcp_belo.services.router import RoutingService
 from app.notifications.dispatcher import build_magic_link, dispatch_notification
 from app.policy.approvals import create_validated_approval
 from app.policy.engine import PolicyDecision, PolicyEngine
+from app.policy.fx import get_usd_rate
 from app.schemas.audit import AuditStepEntry
 from app.schemas.auth import (
     AuthResponse,
@@ -280,7 +281,8 @@ async def _process_event_pipeline(raw_event: RawEventInput) -> ProcessEventRespo
     recommended_route, alternative_routes = await _compute_routes_for_event(normalized, rules)
 
     # 3. Deterministic policy evaluation (NEVER delegated to LLM)
-    decision: PolicyDecision = PolicyEngine.evaluate(normalized, rules)
+    usd_rate = await get_usd_rate(normalized.from_currency)
+    decision: PolicyDecision = PolicyEngine.evaluate(normalized, rules, usd_rate=usd_rate)
 
     # 4. Human-friendly Spanish explanation
     explanation = await generate_explanation(
