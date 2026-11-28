@@ -641,14 +641,31 @@ async def fetch_user_balances(user_id: str) -> UserBalancesResponse:
 
 
 @app.get("/api/users/{user_id}/rules", response_model=UserRuleConfig)
-async def fetch_user_rules(user_id: str) -> UserRuleConfig:
+async def fetch_user_rules(
+    user_id: str,
+    current_user: UserSessionInfo = Depends(get_current_user),
+) -> UserRuleConfig:
     """Get deterministic financial rules for a user."""
+    if user_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="No tienes permiso para consultar las reglas de otro usuario.",
+        )
     return get_user_rules(user_id)
 
 
 @app.put("/api/users/{user_id}/rules", response_model=UserRuleConfig)
-async def update_user_rules(user_id: str, rules: UserRuleConfig) -> UserRuleConfig:
+async def update_user_rules(
+    user_id: str,
+    rules: UserRuleConfig,
+    current_user: UserSessionInfo = Depends(get_current_user),
+) -> UserRuleConfig:
     """Update deterministic financial rules for a user."""
+    if user_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="No tienes permiso para modificar las reglas de otro usuario.",
+        )
     alloc = rules.income_allocation
     total_pct = alloc.liquidity_pct + alloc.savings_pct + alloc.investment_pct
     if alloc.enabled and total_pct != Decimal("100"):

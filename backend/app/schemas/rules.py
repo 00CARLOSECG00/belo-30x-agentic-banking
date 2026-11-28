@@ -44,5 +44,5 @@ class UserRuleConfig(BaseModel):
     # Notificaciones y seguridad
     notify_on_blocked: bool = True
     notify_on_pending_approval: bool = True
-    notification_channel: Literal["WEB_AND_MOBILE_LINK", "WEB_ONLY"] = "WEB_AND_MOBILE_LINK"
+    notification_channel: Literal["EMAIL_MAGIC_LINK", "WEB_AND_MOBILE_LINK", "WEB_ONLY"] = "EMAIL_MAGIC_LINK"
     anomaly_threshold_multiplier: Decimal = Field(default=Decimal("3.0"), gt=1)  # Bloquea si supera 3x el promedio
