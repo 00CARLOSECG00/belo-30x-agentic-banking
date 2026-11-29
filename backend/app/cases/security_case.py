@@ -142,21 +142,27 @@ def extract_text_from_proof(raw_bytes: bytes, ext: str) -> str:
 
 
 async def _extract_text_via_ocr_space(raw_bytes: bytes, ext: str) -> str:
-    """Extract plain text from an image using the OCR.space HTTP API (engine 2 -> fallback 1)."""
+    """Extract plain text from an image via OCR.space (spa -> eng fallback on error/rate-limit/empty)."""
     normalized_ext = ext.lower().strip()
     mime = "jpeg" if normalized_ext == "jpg" else normalized_ext
     b64 = base64.b64encode(raw_bytes).decode("ascii")
     base64_image = f"data:image/{mime};base64,{b64}"
 
+    attempts = (
+        ("spa", "2"),
+        ("eng", "2"),
+        ("eng", "1"),
+    )
+
     async with httpx.AsyncClient(timeout=20.0) as client:
-        for engine in ("2", "1"):
+        for language, engine in attempts:
             try:
                 response = await client.post(
                     _OCR_SPACE_URL,
                     headers={"apikey": settings.OCR_SPACE_API_KEY},
                     data={
                         "base64Image": base64_image,
-                        "language": "spa",
+                        "language": language,
                         "isOverlayRequired": "false",
                         "OCREngine": engine,
                     },
@@ -165,8 +171,9 @@ async def _extract_text_via_ocr_space(raw_bytes: bytes, ext: str) -> str:
                     response.raise_for_status()
                 except httpx.HTTPStatusError as exc:
                     logger.warning(
-                        "OCR.space HTTP %s (OCREngine=%s): %s",
+                        "OCR.space HTTP %s (language=%s, OCREngine=%s): %s",
                         exc.response.status_code,
+                        language,
                         engine,
                         exc.response.text[:500],
                     )
@@ -183,13 +190,21 @@ async def _extract_text_via_ocr_space(raw_bytes: bytes, ext: str) -> str:
                     return parsed_text
 
                 logger.warning(
-                    "OCR.space OCREngine=%s returned empty or error (IsErroredOnProcessing=%s, ErrorMessage=%s)",
+                    "OCR.space empty or error (language=%s, OCREngine=%s, IsErroredOnProcessing=%s, OCRExitCode=%s, ErrorMessage=%s, ErrorDetails=%s)",
+                    language,
                     engine,
                     is_errored,
+                    result.get("OCRExitCode"),
                     result.get("ErrorMessage"),
+                    result.get("ErrorDetails"),
                 )
             except Exception as exc:
-                logger.warning("OCR.space OCREngine=%s failed: %s", engine, exc)
+                logger.warning(
+                    "OCR.space exception (language=%s, OCREngine=%s): %s",
+                    language,
+                    engine,
+                    exc,
+                )
 
     return ""
 

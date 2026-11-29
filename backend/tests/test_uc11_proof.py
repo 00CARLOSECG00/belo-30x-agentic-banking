@@ -69,7 +69,7 @@ class CaseTest(ApiCase):
         return {c["id"]: c["passed"] for c in response.json()["proof"]["checks"]}
 
     def usdt(self) -> str:
-        assets = self.client.get(f"/api/users/{self.user_id}/balances").json()["assets"]
+        assets = self.client.get(f"/api/users/{self.user_id}/balances", headers=self.owner).json()["assets"]
         return next(a["balance"] for a in assets if a["ticker"] == "USDT")
 
 

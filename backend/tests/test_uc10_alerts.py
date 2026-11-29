@@ -97,11 +97,11 @@ class DecisionAccessTests(ApiCase):
         self.assertNotIn("#t=", str(trail))
 
     def test_link_rejects_without_moving_money(self):
-        user_id, _headers, proposal_id, notification = self.pending()
-        before = self.client.get(f"/api/users/{user_id}/balances").json()["total_usd"]
+        user_id, headers, proposal_id, notification = self.pending()
+        before = self.client.get(f"/api/users/{user_id}/balances", headers=headers).json()["total_usd"]
         response = self.decide(proposal_id, "REJECT", link=signed_part(notification["magic_link"]))
         self.assertEqual(response.json()["status"], "REJECTED")
-        after = self.client.get(f"/api/users/{user_id}/balances").json()["total_usd"]
+        after = self.client.get(f"/api/users/{user_id}/balances", headers=headers).json()["total_usd"]
         self.assertEqual(before, after)
 
     def test_link_of_another_proposal_is_refused(self):
@@ -199,7 +199,7 @@ class AccountAccessTests(ApiCase):
         self.assertEqual(response.json()["proposal"]["status"], "PENDING_APPROVAL")
         self.assertNotIn("#t=", response.text)
         self.assertNotIn("token=", response.text)
-        balances = self.client.get(f"/api/users/{user_id}/balances").json()["assets"]
+        balances = self.client.get(f"/api/users/{user_id}/balances", headers=owner).json()["assets"]
         self.assertEqual(next(a["balance"] for a in balances if a["ticker"] == "USDT"), "1000.00")
         # The same event sent by the owner follows the rules as before.
         owned = self.event(user_id, owner, **recurring).json()

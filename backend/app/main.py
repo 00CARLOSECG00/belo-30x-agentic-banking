@@ -813,8 +813,12 @@ async def onboard_user(payload: UserOnboardRequest) -> UserOnboardResponse:
 
 
 @app.get("/api/users/{user_id}/balances", response_model=UserBalancesResponse)
-async def fetch_user_balances(user_id: str) -> UserBalancesResponse:
-    """Get real-time persisted asset balances for a user."""
+async def fetch_user_balances(
+    user_id: str,
+    current_user: UserSessionInfo = Depends(get_current_user),
+) -> UserBalancesResponse:
+    """Get real-time persisted asset balances for a user (only the account owner)."""
+    _require_owner(user_id, current_user)
     return get_user_balances(user_id)
 
 
@@ -946,8 +950,12 @@ async def resend_alert(
 
 
 @app.get("/api/users/{user_id}/proposals", response_model=list[ProposalResponse])
-async def fetch_user_proposals(user_id: str) -> list[ProposalResponse]:
-    """List all proposals for a user ordered from newest to oldest."""
+async def fetch_user_proposals(
+    user_id: str,
+    current_user: UserSessionInfo = Depends(get_current_user),
+) -> list[ProposalResponse]:
+    """List all proposals for a user ordered from newest to oldest (only the account owner)."""
+    _require_owner(user_id, current_user)
     return list_user_proposals(user_id)
 
 
@@ -1312,13 +1320,28 @@ async def decide_proposal_via_magic_link(
 
 
 @app.get("/api/proposals/{proposal_id}/audit", response_model=list[AuditStepEntry])
-async def fetch_proposal_audit(proposal_id: str) -> list[AuditStepEntry]:
-    """Return the complete chronological audit trail for a proposal."""
+async def fetch_proposal_audit(
+    proposal_id: str,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    x_approval_token: Optional[str] = Header(default=None),
+) -> list[AuditStepEntry]:
+    """Return the complete chronological audit trail for a proposal.
+
+    Solo para el dueño con sesión o para quien tenga un enlace de aprobación válido.
+    """
     proposal = get_proposal(proposal_id)
     if proposal is None:
         raise HTTPException(
             status_code=404, detail=f"Propuesta '{proposal_id}' no encontrada."
         )
+    user = _optional_user(credentials)
+    if user is None or user.id != proposal.user_id:
+        try:
+            if not x_approval_token:
+                raise MagicLinkError("Falta la sesión o el enlace de aprobación.")
+            verify_magic_token(x_approval_token, proposal.id, proposal.user_id)
+        except MagicLinkError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
     return get_proposal_audit_logs(proposal_id)
 
 
