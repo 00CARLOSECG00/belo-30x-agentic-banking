@@ -249,6 +249,8 @@ class BeloMCPClient:
             self.mock_mode = _parse_bool_env("MOCK_MODE", default=not bool(self.api_key))
         else:
             self.mock_mode = mock_mode
+        if api_key is None and not self.mock_mode:
+            self._load_persisted_oauth_tokens()
         self._timeout = timeout_seconds
         self._session_id: str | None = None
         self._protocol_version: str | None = None
@@ -256,6 +258,56 @@ class BeloMCPClient:
         self._init_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
         self._http_client: httpx.AsyncClient | None = None
+
+    def _load_persisted_oauth_tokens(self) -> None:
+        """Load rotated Belo OAuth tokens from Supabase ``app_secrets`` as fallback if available."""
+        try:
+            from ...db.session import get_supabase_client
+
+            supabase_client = get_supabase_client()
+            if supabase_client is None:
+                return
+            resp = (
+                supabase_client.table("app_secrets")
+                .select("key, value")
+                .in_("key", ["BELO_MCP_API_KEY", "BELO_MCP_REFRESH_TOKEN"])
+                .execute()
+            )
+            rows = getattr(resp, "data", None) or []
+            stored: dict[str, str] = {}
+            for row in rows:
+                if isinstance(row, dict):
+                    k = str(row.get("key") or "").strip()
+                    v = str(row.get("value") or "").strip()
+                    if k and v:
+                        stored[k] = v
+            if stored.get("BELO_MCP_API_KEY"):
+                self.api_key = stored["BELO_MCP_API_KEY"]
+                os.environ["BELO_MCP_API_KEY"] = self.api_key
+            if stored.get("BELO_MCP_REFRESH_TOKEN"):
+                self.refresh_token = stored["BELO_MCP_REFRESH_TOKEN"]
+                os.environ["BELO_MCP_REFRESH_TOKEN"] = self.refresh_token
+        except Exception as exc:
+            logger.debug("No se pudieron leer tokens OAuth desde app_secrets: %s", exc)
+
+    def _persist_oauth_tokens(self) -> None:
+        """Silently persist rotated OAuth tokens to Supabase ``app_secrets`` if available."""
+        try:
+            from ...db.session import get_supabase_client
+
+            supabase_client = get_supabase_client()
+            if supabase_client is None:
+                return
+            rows: list[dict[str, str]] = []
+            if self.api_key:
+                rows.append({"key": "BELO_MCP_API_KEY", "value": self.api_key})
+            if self.refresh_token:
+                rows.append({"key": "BELO_MCP_REFRESH_TOKEN", "value": self.refresh_token})
+            if not rows:
+                return
+            supabase_client.table("app_secrets").upsert(rows, on_conflict="key").execute()
+        except Exception as exc:
+            logger.debug("No se pudieron persistir tokens OAuth en app_secrets: %s", exc)
 
     def _build_headers(self) -> dict[str, str]:
         headers = {
@@ -332,9 +384,12 @@ class BeloMCPClient:
                 return False
 
             self.api_key = new_access_token
+            os.environ["BELO_MCP_API_KEY"] = new_access_token
             new_refresh_token = str(payload.get("refresh_token") or "").strip()
             if new_refresh_token:
                 self.refresh_token = new_refresh_token
+                os.environ["BELO_MCP_REFRESH_TOKEN"] = new_refresh_token
+            self._persist_oauth_tokens()
             self._session_id = None
             self._initialized = False
             logger.info("Token OAuth de Belo MCP refrescado exitosamente en memoria.")
@@ -476,6 +531,174 @@ class BeloMCPClient:
         response = await self.call_tool("belo_get_movements", args)
         movements = response.get("movements", [])
         return movements if isinstance(movements, list) else []
+
+    @staticmethod
+    def _extract_list_from_tool_response(
+        raw_response: dict[str, Any],
+        candidate_keys: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        """Extract a list of dicts from structuredContent, JSON text content, or flat keys."""
+        unwrapped = BeloMCPClient._unwrap_tool_result(raw_response)
+        for container in (unwrapped, raw_response):
+            if isinstance(container, list):
+                return [item for item in container if isinstance(item, dict)]
+            if isinstance(container, dict):
+                for key in candidate_keys:
+                    val = container.get(key)
+                    if isinstance(val, list):
+                        return [item for item in val if isinstance(item, dict)]
+        content = raw_response.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    raw_text = str(item.get("text") or "").strip()
+                    if raw_text.startswith("["):
+                        try:
+                            parsed = json.loads(raw_text)
+                            if isinstance(parsed, list):
+                                return [row for row in parsed if isinstance(row, dict)]
+                        except json.JSONDecodeError:
+                            pass
+        return []
+
+    @staticmethod
+    def _to_float(value: Any, default: float = 0.0) -> float:
+        if value is None or value == "":
+            return default
+        try:
+            return float(Decimal(str(value).strip()))
+        except Exception:
+            return default
+
+    async def get_live_account_summary(self) -> dict[str, Any]:
+        """Fetch live balances and last 5 transactions from Belo B2B MCP."""
+        if self.mock_mode:
+            return {"connected": False, "balances": [], "recent_transactions": []}
+
+        primary_codes = {"COLT", "USDT", "USDC", "ARGT"}
+        try:
+            balances_raw = await self.call_tool("belo_get_balances", {})
+            if self._is_tool_error(balances_raw):
+                raise McpBeloError(self._extract_error_message(balances_raw))
+            raw_balances = self._extract_list_from_tool_response(
+                balances_raw, ("balances", "data", "items", "accounts")
+            )
+
+            clean_balances: list[dict[str, Any]] = []
+            for row in raw_balances:
+                currency_code = str(
+                    row.get("currencyCode")
+                    or row.get("currency")
+                    or row.get("code")
+                    or row.get("symbol")
+                    or ""
+                ).strip()
+                if not currency_code:
+                    continue
+                available = self._to_float(
+                    row.get("available")
+                    if row.get("available") is not None
+                    else row.get("balance", row.get("amount", 0.0))
+                )
+                if available <= 0 and currency_code.upper() not in primary_codes:
+                    continue
+                name = str(
+                    row.get("name") or row.get("currencyName") or currency_code
+                ).strip()
+                raw_yield = (
+                    row.get("yield_rate")
+                    if row.get("yield_rate") is not None
+                    else row.get("yieldRate", row.get("apy", row.get("annualYield")))
+                )
+                yield_rate = (
+                    self._to_float(raw_yield, default=0.0)
+                    if raw_yield is not None and str(raw_yield).strip() != ""
+                    else None
+                )
+                clean_balances.append(
+                    {
+                        "currencyCode": currency_code,
+                        "name": name,
+                        "available": available,
+                        "yield_rate": yield_rate,
+                    }
+                )
+
+            clean_balances.sort(
+                key=lambda b: (
+                    0 if b["available"] > 0 else 1,
+                    -b["available"],
+                    b["currencyCode"],
+                )
+            )
+
+            raw_txs: list[dict[str, Any]] = []
+            try:
+                tx_raw = await self.call_tool("belo_list_transactions", {"limit": 5})
+                if not self._is_tool_error(tx_raw):
+                    raw_txs = self._extract_list_from_tool_response(
+                        tx_raw, ("transactions", "movements", "data", "items")
+                    )
+            except Exception as tx_exc:
+                logger.warning("belo_list_transactions falló (%s); intentando belo_get_movements.", tx_exc)
+                try:
+                    mov_raw = await self.call_tool("belo_get_movements", {"limit": 5})
+                    if not self._is_tool_error(mov_raw):
+                        raw_txs = self._extract_list_from_tool_response(
+                            mov_raw, ("movements", "transactions", "data", "items")
+                        )
+                except Exception:
+                    raw_txs = []
+
+            recent_transactions: list[dict[str, Any]] = []
+            for tx in raw_txs[:5]:
+                tx_id = str(
+                    tx.get("id")
+                    or tx.get("transactionId")
+                    or tx.get("movement_id")
+                    or tx.get("referenceId")
+                    or ""
+                ).strip()
+                tx_type = str(
+                    tx.get("type") or tx.get("operationType") or "TRANSACTION"
+                ).strip()
+                tx_status = str(tx.get("status") or "COMPLETED").strip()
+                raw_amount = (
+                    tx.get("amount")
+                    if tx.get("amount") is not None
+                    else tx.get("quoteAmount", tx.get("value", "0"))
+                )
+                currency = str(
+                    tx.get("currency")
+                    or tx.get("currencyCode")
+                    or tx.get("quoteCurrency")
+                    or ""
+                ).strip()
+                created_at = str(
+                    tx.get("createdAt")
+                    or tx.get("created_at")
+                    or tx.get("timestamp")
+                    or ""
+                ).strip()
+                recent_transactions.append(
+                    {
+                        "id": tx_id,
+                        "type": tx_type,
+                        "status": tx_status,
+                        "amount": str(raw_amount) if raw_amount is not None else "0",
+                        "currency": currency,
+                        "createdAt": created_at,
+                    }
+                )
+
+            return {
+                "connected": True,
+                "balances": clean_balances,
+                "recent_transactions": recent_transactions,
+            }
+        except Exception as exc:
+            logger.warning("No se pudo obtener resumen en vivo de Belo MCP: %s", exc)
+            return {"connected": False, "balances": [], "recent_transactions": []}
 
     async def execute_operation(
         self,

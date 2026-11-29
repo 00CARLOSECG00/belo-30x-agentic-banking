@@ -871,6 +871,18 @@ async def health_check() -> dict[str, Any]:
     }
 
 
+@app.get("/api/belo/live-account")
+async def get_belo_live_account() -> dict[str, Any]:
+    """Return live balances and recent transactions from Belo B2B MCP without failing the UI."""
+    if settings.MOCK_MODE:
+        return {"connected": False, "balances": [], "recent_transactions": []}
+    try:
+        return await executor_service.mcp_client.get_live_account_summary()
+    except Exception as exc:
+        logger.warning("Error consultando /api/belo/live-account: %s", exc)
+        return {"connected": False, "balances": [], "recent_transactions": []}
+
+
 @app.post("/api/auth/register", response_model=AuthResponse, status_code=201)
 async def register_user(payload: RegisterRequest) -> AuthResponse:
     """Register a new user with hashed password/PIN and return a signed bearer token."""

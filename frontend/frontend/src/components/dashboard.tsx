@@ -18,6 +18,7 @@ import {
   Fingerprint,
   LockKeyhole,
   Plus,
+  RefreshCw,
   Send,
   Shield,
   Sparkles,
@@ -42,6 +43,7 @@ import {
 } from '@/lib/api'
 import type {
   AlertResponse,
+  BeloLiveAccountResponse,
   MagicLinkResponse,
   ProcessEventResponse,
   ProposalResponse,
@@ -81,6 +83,21 @@ export function Dashboard() {
   const [qr, setQr] = useState<string | null>(null)
   const [hideBalance, setHideBalance] = useState(false)
   const [pdfBusy, setPdfBusy] = useState(false)
+  const [liveAccount, setLiveAccount] = useState<BeloLiveAccountResponse | null>(null)
+  const [liveLoading, setLiveLoading] = useState(false)
+  const [activityTab, setActivityTab] = useState<'proposals' | 'belo_live'>('proposals')
+
+  const refreshLiveAccount = useCallback(async () => {
+    setLiveLoading(true)
+    try {
+      const live = await apiRequest<BeloLiveAccountResponse>(config.endpoints.beloLiveAccount)
+      setLiveAccount(live)
+    } catch {
+      setLiveAccount({ connected: false, balances: [], recent_transactions: [] })
+    } finally {
+      setLiveLoading(false)
+    }
+  }, [])
 
   async function handleDownloadSummaryPdf() {
     const activeUser = user ?? getStoredUser()
@@ -154,7 +171,8 @@ export function Dashboard() {
 
   useEffect(() => {
     void loadData()
-  }, [loadData])
+    void refreshLiveAccount()
+  }, [loadData, refreshLiveAccount])
 
   // Refresh without the loading state when something changes elsewhere (Telegram, magic link).
   useEffect(() => {
@@ -334,6 +352,137 @@ export function Dashboard() {
         <div className="balance-glow" />
       </section>
 
+      <section
+        aria-label="Saldo real en vivo de Belo B2B MCP"
+        style={{
+          marginTop: 12,
+          marginBottom: 16,
+          padding: '12px 16px',
+          borderRadius: 16,
+          border: liveAccount?.connected
+            ? '1px solid rgba(34, 197, 94, 0.35)'
+            : '1px solid rgba(255, 255, 255, 0.08)',
+          background: liveAccount?.connected
+            ? 'linear-gradient(135deg, rgba(20, 83, 45, 0.22), rgba(17, 24, 39, 0.72))'
+            : 'rgba(255, 255, 255, 0.03)',
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+        }}
+      >
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '4px 10px',
+              borderRadius: 999,
+              fontSize: 11,
+              fontWeight: 700,
+              letterSpacing: '0.02em',
+              background: liveAccount?.connected
+                ? 'rgba(34, 197, 94, 0.18)'
+                : 'rgba(148, 163, 184, 0.14)',
+              color: liveAccount?.connected ? '#4ade80' : '#94a3b8',
+              border: liveAccount?.connected
+                ? '1px solid rgba(74, 222, 128, 0.35)'
+                : '1px solid rgba(148, 163, 184, 0.2)',
+            }}
+          >
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: '50%',
+                background: liveAccount?.connected ? '#22c55e' : '#94a3b8',
+              }}
+            />
+            En vivo · Belo B2B MCP
+          </span>
+
+          {liveLoading && !liveAccount ? (
+            <span style={{ fontSize: 12, color: '#94a3b8' }}>Consultando cuenta real…</span>
+          ) : liveAccount?.connected ? (
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+              {liveAccount.balances.length > 0 ? (
+                liveAccount.balances.map((b, idx) => {
+                  const formatted = hideBalance
+                    ? '••••'
+                    : b.available.toLocaleString('es-AR', {
+                        minimumFractionDigits: b.available >= 1000 ? 0 : 2,
+                        maximumFractionDigits: 2,
+                      })
+                  const apyPct =
+                    typeof b.yield_rate === 'number' && b.yield_rate > 0
+                      ? b.yield_rate <= 1
+                        ? b.yield_rate * 100
+                        : b.yield_rate
+                      : null
+                  return (
+                    <span
+                      key={b.currencyCode}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        fontSize: 13,
+                        color: '#f8fafc',
+                        fontWeight: 600,
+                      }}
+                    >
+                      {idx > 0 && <span style={{ color: '#64748b', marginRight: 3 }}>·</span>}
+                      <span>
+                        {formatted} {b.currencyCode}
+                      </span>
+                      {apyPct !== null && (
+                        <small
+                          style={{
+                            fontSize: 11,
+                            color: '#4ade80',
+                            background: 'rgba(34, 197, 94, 0.14)',
+                            padding: '1px 6px',
+                            borderRadius: 999,
+                            fontWeight: 600,
+                          }}
+                        >
+                          {apyPct.toFixed(1)}% APY
+                        </small>
+                      )}
+                    </span>
+                  )
+                })
+              ) : (
+                <span style={{ fontSize: 12, color: '#cbd5e1' }}>
+                  Conectado sin saldos disponibles reportados.
+                </span>
+              )}
+            </div>
+          ) : (
+            <span style={{ fontSize: 12, color: '#94a3b8' }}>
+              Modo Demo/Sandbox activo (conecta Belo MCP en vivo para ver saldos reales).
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          className="button-secondary"
+          disabled={liveLoading}
+          onClick={() => void refreshLiveAccount()}
+          title="Actualizar saldo real de Belo MCP"
+          style={{ padding: '6px 10px', fontSize: 12 }}
+        >
+          <RefreshCw
+            size={13}
+            style={liveLoading ? { animation: 'spin 1s linear infinite' } : undefined}
+          />{' '}
+          {liveLoading ? 'Actualizando…' : '↻'}
+        </button>
+      </section>
+
       <section className="asset-grid" aria-label="Tus activos">
         {loading && !balances ? (
           <div className="asset-card">
@@ -505,7 +654,56 @@ export function Dashboard() {
               <span className="count-badge">{actionableProposals.length}</span>
             </h2>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div
+              role="tablist"
+              aria-label="Vista de actividad"
+              style={{
+                display: 'inline-flex',
+                padding: 3,
+                borderRadius: 10,
+                background: 'rgba(255, 255, 255, 0.05)',
+                border: '1px solid rgba(255, 255, 255, 0.08)',
+                gap: 4,
+              }}
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activityTab === 'proposals'}
+                onClick={() => setActivityTab('proposals')}
+                style={{
+                  padding: '5px 10px',
+                  borderRadius: 7,
+                  border: 'none',
+                  cursor: 'pointer',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  background: activityTab === 'proposals' ? 'rgba(139, 92, 246, 0.25)' : 'transparent',
+                  color: activityTab === 'proposals' ? '#f8fafc' : '#94a3b8',
+                }}
+              >
+                Propuestas
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activityTab === 'belo_live'}
+                onClick={() => setActivityTab('belo_live')}
+                style={{
+                  padding: '5px 10px',
+                  borderRadius: 7,
+                  border: 'none',
+                  cursor: 'pointer',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  background: activityTab === 'belo_live' ? 'rgba(34, 197, 94, 0.2)' : 'transparent',
+                  color: activityTab === 'belo_live' ? '#4ade80' : '#94a3b8',
+                }}
+              >
+                Belo MCP ({liveAccount?.recent_transactions.length ?? 0})
+              </button>
+            </div>
             <button
               type="button"
               className="button-secondary"
@@ -520,34 +718,100 @@ export function Dashboard() {
           </div>
         </div>
 
-        <div className="proposal-list">
-          {loading ? (
-            <div className="skeleton-line" />
-          ) : recentProposals.length === 0 ? (
-            <div className="empty-state" style={{ padding: '24px 0', textAlign: 'center' }}>
-              <strong>Todavía no hay propuestas</strong>
-              <p style={{ color: '#858596', fontSize: 11, marginTop: 6 }}>
-                Probá una simulación o describí un evento arriba para ver el motor agéntico en acción.
-              </p>
-            </div>
-          ) : (
-            recentProposals.map((p) => (
-              <ProposalRow
-                key={p.id}
-                proposal={p}
-                onQr={() => setQr(p.id)}
-                onDecided={(updated) => {
-                  setProposals((prev) =>
-                    prev.map((item) => (item.id === updated.id ? updated : item)),
-                  )
-                  if (user?.id) void refreshBalances(user.id)
-                  window.dispatchEvent(new Event(CHECK_ALERTS))
-                }}
-                onNotice={setNotice}
-              />
-            ))
-          )}
-        </div>
+        {activityTab === 'belo_live' ? (
+          <div className="proposal-list">
+            {liveLoading && !liveAccount ? (
+              <div className="skeleton-line" />
+            ) : !liveAccount?.connected ? (
+              <div className="empty-state" style={{ padding: '24px 0', textAlign: 'center' }}>
+                <strong>Belo B2B MCP no está conectado en vivo</strong>
+                <p style={{ color: '#858596', fontSize: 11, marginTop: 6 }}>
+                  Desactiva MOCK_MODE y configura tus credenciales OAuth de Belo MCP para ver las
+                  transacciones reales de tu cuenta.
+                </p>
+              </div>
+            ) : liveAccount.recent_transactions.length === 0 ? (
+              <div className="empty-state" style={{ padding: '24px 0', textAlign: 'center' }}>
+                <strong>Sin movimientos recientes en Belo</strong>
+                <p style={{ color: '#858596', fontSize: 11, marginTop: 6 }}>
+                  Las últimas transacciones reales de tu cuenta Belo aparecerán aquí.
+                </p>
+              </div>
+            ) : (
+              liveAccount.recent_transactions.map((tx, idx) => (
+                <div
+                  key={tx.id || `${tx.type}-${idx}`}
+                  className="proposal-row"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    padding: '12px 14px',
+                  }}
+                >
+                  <div>
+                    <strong style={{ fontSize: 13 }}>
+                      {tx.type} {tx.currency ? `· ${tx.currency}` : ''}
+                    </strong>
+                    <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+                      {tx.id ? `ID: ${tx.id.slice(0, 14)}${tx.id.length > 14 ? '…' : ''}` : 'Belo MCP'}
+                      {tx.createdAt ? ` · ${formatRelativeTime(tx.createdAt)}` : ''}
+                    </div>
+                  </div>
+                  <div style={{ textAlign: 'right' }}>
+                    <div style={{ fontWeight: 700, fontSize: 13 }}>
+                      {hideBalance ? '••••' : `${tx.amount} ${tx.currency}`}
+                    </div>
+                    <span
+                      style={{
+                        display: 'inline-block',
+                        marginTop: 2,
+                        fontSize: 10,
+                        fontWeight: 700,
+                        padding: '2px 7px',
+                        borderRadius: 999,
+                        background: 'rgba(34, 197, 94, 0.14)',
+                        color: '#4ade80',
+                      }}
+                    >
+                      {tx.status}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        ) : (
+          <div className="proposal-list">
+            {loading ? (
+              <div className="skeleton-line" />
+            ) : recentProposals.length === 0 ? (
+              <div className="empty-state" style={{ padding: '24px 0', textAlign: 'center' }}>
+                <strong>Todavía no hay propuestas</strong>
+                <p style={{ color: '#858596', fontSize: 11, marginTop: 6 }}>
+                  Probá una simulación o describí un evento arriba para ver el motor agéntico en acción.
+                </p>
+              </div>
+            ) : (
+              recentProposals.map((p) => (
+                <ProposalRow
+                  key={p.id}
+                  proposal={p}
+                  onQr={() => setQr(p.id)}
+                  onDecided={(updated) => {
+                    setProposals((prev) =>
+                      prev.map((item) => (item.id === updated.id ? updated : item)),
+                    )
+                    if (user?.id) void refreshBalances(user.id)
+                    window.dispatchEvent(new Event(CHECK_ALERTS))
+                  }}
+                  onNotice={setNotice}
+                />
+              ))
+            )}
+          </div>
+        )}
       </section>
 
       <div className="security-footer">

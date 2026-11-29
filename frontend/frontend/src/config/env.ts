@@ -39,6 +39,7 @@ export const config = {
     userSummaryPdf:
       process.env.NEXT_PUBLIC_API_USER_SUMMARY_PDF ?? '/api/users/{user_id}/reports/summary-pdf',
     supportChat: process.env.NEXT_PUBLIC_API_SUPPORT_CHAT ?? '/api/support/chat',
+    beloLiveAccount: process.env.NEXT_PUBLIC_API_BELO_LIVE_ACCOUNT ?? '/api/belo/live-account',
   },
   assets: {
     tokens: process.env.NEXT_PUBLIC_ASSETS_TOKENS_PATH ?? '/assets/tokens',

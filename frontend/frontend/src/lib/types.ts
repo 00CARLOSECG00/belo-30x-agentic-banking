@@ -231,3 +231,25 @@ export interface EscalationResponse {
   already_escalated: boolean
   message: string
 }
+
+export interface BeloLiveBalance {
+  currencyCode: string
+  name: string
+  available: number
+  yield_rate?: number | null
+}
+
+export interface BeloLiveTransaction {
+  id: string
+  type: string
+  status: string
+  amount: string | number
+  currency: string
+  createdAt: string
+}
+
+export interface BeloLiveAccountResponse {
+  connected: boolean
+  balances: BeloLiveBalance[]
+  recent_transactions: BeloLiveTransaction[]
+}
