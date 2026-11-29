@@ -73,7 +73,15 @@ export interface HealthResponse {
 }
 
 export type EventSource = 'USER_PROMPT' | 'BELO_INCOMING' | 'MCP_ALERT'
-export type EventType = 'PAYMENT' | 'SAVING' | 'INVESTMENT' | 'SWAP' | 'BRIDGE' | 'INCOME_RECEIVED'
+export type EventType =
+  | 'PAYMENT'
+  | 'SAVING'
+  | 'INVESTMENT'
+  | 'SWAP'
+  | 'BRIDGE'
+  | 'INCOME_RECEIVED'
+  | 'BELOTAG_TRANSFER'
+  | 'PIX_PAYMENT'
 export type EventCategory = 'SUBSCRIPTION' | 'SERVICES' | 'SAVINGS' | 'DEFI_YIELD' | 'TRANSFER' | 'INCOME' | 'OTHER'
 
 export interface NormalizedEvent {
@@ -85,6 +93,9 @@ export interface NormalizedEvent {
   from_chain: string
   to_chain: string
   merchant_or_target: string
+  belotag?: string | null
+  pix_key?: string | null
+  address_type?: string | null
   category: EventCategory
   is_recurring: boolean
   confidence_score: string | number
@@ -119,6 +130,8 @@ export interface ExecutionReceipt {
   status: 'EXECUTED' | 'SIMULATED' | 'REJECTED_UNAPPROVED'
   tx_hashes: string[]
   executed_steps: Record<string, unknown>[]
+  belo_approval_url?: string | null
+  belo_status?: string | null
   timestamp: string
 }
 

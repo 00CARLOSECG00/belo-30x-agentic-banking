@@ -19,6 +19,7 @@ import {
   apiRequest,
   computeRouteFeeUsd,
   formatEventTitle,
+  formatTargetDisplay,
   formatProposalStatus,
   getAccessToken,
   isActionableStatus,
@@ -219,6 +220,25 @@ export default function Approve() {
                 ? `${proposal.execution_receipt.status === 'SIMULATED' ? 'Tx simulada' : 'Tx'}: ${proposal.execution_receipt.tx_hashes[0].slice(0, 18)}…`
                 : 'Tu decisión quedó registrada en el historial de auditoría.'}
             </p>
+            {(proposal.execution_receipt?.belo_approval_url ||
+              proposal.execution_receipt?.belo_status === 'AWAITING_BELO_APPROVAL') && (
+              <div
+                className="approval-warning"
+                style={{ marginTop: 10, marginBottom: 12, justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}
+              >
+                <span>Confirmación pendiente en la app de Belo para finalizar el envío.</span>
+                {proposal.execution_receipt?.belo_approval_url && (
+                  <a
+                    href={proposal.execution_receipt.belo_approval_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="approve-button"
+                  >
+                    Confirmar en app Belo <ArrowRight size={15} />
+                  </a>
+                )}
+              </div>
+            )}
             {signedIn ? (
               <div style={{ display: 'flex', gap: 10 }}>
                 <Link href={`/audit/${proposal.id}`} className="button-secondary">
@@ -263,7 +283,7 @@ export default function Approve() {
                 {Number(ev.amount).toLocaleString('es-AR', { maximumFractionDigits: 2 })}{' '}
                 <small>{ev.from_currency}</small>
               </strong>
-              <span>{ev.merchant_or_target}</span>
+              <span>{formatTargetDisplay(ev)}</span>
             </div>
             <div className="approval-detail">
               <span>Explicación</span>

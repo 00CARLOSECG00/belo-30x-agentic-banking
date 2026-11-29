@@ -33,6 +33,7 @@ import {
   computeRouteFeeUsd,
   downloadPdf,
   formatEventTitle,
+  formatTargetDisplay,
   formatProposalStatus,
   formatRelativeTime,
   getStoredBalances,
@@ -752,7 +753,7 @@ function ProposalRow({
         <TokenIcon ticker={ev.from_currency} chain={ev.from_chain} />
         <div className="proposal-info">
           <strong>
-            {formatEventTitle(ev.event_type)} <span>· {ev.merchant_or_target}</span>
+            {formatEventTitle(ev.event_type)} <span>· {formatTargetDisplay(ev)}</span>
           </strong>
           <small>{p.human_explanation || p.rule_evaluation_reason}</small>
           <div className="proposal-route">

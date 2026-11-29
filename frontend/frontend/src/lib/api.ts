@@ -240,11 +240,31 @@ export function formatEventTitle(eventType: string): string {
       return 'Ahorro'
     case 'SWAP':
       return 'Conversión'
+    case 'BELOTAG_TRANSFER':
+      return 'Envío a $belotag'
+    case 'PIX_PAYMENT':
+      return 'Pago PIX'
     case 'BRIDGE':
       return 'Transferencia entre redes'
     default:
       return 'Operación'
   }
+}
+
+export function formatTargetDisplay(ev: {
+  event_type: string
+  merchant_or_target: string
+  belotag?: string | null
+  pix_key?: string | null
+}): string {
+  if (ev.event_type === 'BELOTAG_TRANSFER' || ev.belotag) {
+    const tag = (ev.belotag || ev.merchant_or_target || '').replace(/^[@$]/, '')
+    return `@${tag} · Red interna Belo`
+  }
+  if (ev.event_type === 'PIX_PAYMENT' || ev.pix_key) {
+    return `PIX · ${ev.pix_key || ev.merchant_or_target}`
+  }
+  return ev.merchant_or_target
 }
 
 export function computeRouteFeeUsd(route?: { steps?: { estimated_fee_usd?: string | number }[] } | null): number {

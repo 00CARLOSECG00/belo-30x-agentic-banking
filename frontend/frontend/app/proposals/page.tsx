@@ -10,6 +10,7 @@ import {
   computeRouteFeeUsd,
   downloadPdf,
   formatEventTitle,
+  formatTargetDisplay,
   formatProposalStatus,
   formatRelativeTime,
   getStoredUser,
@@ -216,7 +217,7 @@ export default function Proposals() {
                     <TokenIcon ticker={ev.from_currency} chain={ev.from_chain} />
                     <div className="proposal-info">
                       <strong>
-                        {formatEventTitle(ev.event_type)} <span>· {ev.merchant_or_target}</span>
+                        {formatEventTitle(ev.event_type)} <span>· {formatTargetDisplay(ev)}</span>
                       </strong>
                       <small>{p.human_explanation || p.rule_evaluation_reason}</small>
                       <div className="proposal-route">
@@ -333,7 +334,7 @@ export default function Proposals() {
                     <TokenIcon ticker={ev.from_currency} chain={ev.from_chain} />
                     <div className="proposal-info">
                       <strong>
-                        {formatEventTitle(ev.event_type)} <span>· {ev.merchant_or_target}</span>
+                        {formatEventTitle(ev.event_type)} <span>· {formatTargetDisplay(ev)}</span>
                       </strong>
                       <small>{p.human_explanation || p.rule_evaluation_reason}</small>
                     </div>
@@ -346,6 +347,16 @@ export default function Proposals() {
                     </div>
                     <div className="proposal-actions">
                       <span className={`status-pill ${statusInfo.tone}`}>{statusInfo.label}</span>
+                      {p.execution_receipt?.belo_approval_url && (
+                        <a
+                          href={p.execution_receipt.belo_approval_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="approve-button"
+                        >
+                          Confirmar en app Belo
+                        </a>
+                      )}
                       <button
                         type="button"
                         className="button-secondary"
