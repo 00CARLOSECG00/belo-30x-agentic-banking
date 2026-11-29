@@ -18,11 +18,15 @@ import { config } from '@/config/env'
 import {
   apiRequest,
   computeRouteFeeUsd,
+  type ExecutionMode,
   formatEventTitle,
   formatTargetDisplay,
   formatProposalStatus,
   getAccessToken,
+  getExecutionMode,
   isActionableStatus,
+  isDemoTarget,
+  setExecutionMode as persistExecutionMode,
 } from '@/lib/api'
 import type { ProposalResponse, RouteOption } from '@/lib/types'
 import type { SecurityCase } from '@/lib/case-types'
@@ -63,6 +67,11 @@ export default function Approve() {
   const [loading, setLoading] = useState(true)
   const [resultMessage, setResultMessage] = useState('')
   const [resultTone, setResultTone] = useState<'done' | 'cancel'>('done')
+  const [executionMode, setExecutionModeState] = useState<ExecutionMode>('live')
+
+  useEffect(() => {
+    setExecutionModeState(getExecutionMode())
+  }, [])
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [securityCase, setSecurityCase] = useState<SecurityCase | null>(null)
@@ -137,6 +146,7 @@ export default function Approve() {
       const payload: Record<string, unknown> = {
         decision,
         decided_via: access === 'magic_link' ? 'MOBILE_LINK' : 'WEB_UI',
+        execution_mode: executionMode,
       }
       if (decision === 'APPROVE' && activeRoute?.route_id) {
         payload.selected_route_id = activeRoute.route_id
@@ -284,6 +294,46 @@ export default function Approve() {
                 <small>{ev.from_currency}</small>
               </strong>
               <span>{formatTargetDisplay(ev)}</span>
+            </div>
+            <div className="approval-detail">
+              <span>Modo de ejecución</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '3px 9px',
+                    borderRadius: 999,
+                    fontSize: 11,
+                    fontWeight: 700,
+                    background:
+                      executionMode === 'simulation' || isDemoTarget(ev)
+                        ? 'rgba(234, 179, 8, 0.16)'
+                        : 'rgba(34, 197, 94, 0.16)',
+                    color:
+                      executionMode === 'simulation' || isDemoTarget(ev) ? '#facc15' : '#4ade80',
+                  }}
+                >
+                  {executionMode === 'simulation' || isDemoTarget(ev)
+                    ? 'Simulación (Sandbox)'
+                    : 'En vivo (Belo MCP)'}
+                </span>
+                {!isDemoTarget(ev) && (
+                  <button
+                    type="button"
+                    className="button-secondary"
+                    style={{ padding: '3px 8px', fontSize: 11 }}
+                    onClick={() => {
+                      const next: ExecutionMode = executionMode === 'live' ? 'simulation' : 'live'
+                      setExecutionModeState(next)
+                      persistExecutionMode(next)
+                    }}
+                  >
+                    Cambiar a {executionMode === 'live' ? 'Simulación' : 'En vivo'}
+                  </button>
+                )}
+              </div>
             </div>
             <div className="approval-detail">
               <span>Explicación</span>

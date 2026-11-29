@@ -112,6 +112,7 @@ class ExecutorService:
         approval: ValidatedApproval | None,
         sender_address: str = "0x000000000000000000000000000000000000dEaD",
         recipient_address: str | None = None,
+        force_simulation: bool = False,
     ) -> ExecutionReceipt:
         """Execute (or simulate) a vetted :class:`RouteOption` after verifying approval.
 
@@ -122,6 +123,7 @@ class ExecutorService:
             approval: Mandatory :class:`ValidatedApproval` proving policy or human sign-off.
             sender_address: Source EVM wallet address (also used as LayerZero refund address).
             recipient_address: Optional destination EVM address (defaults to ``sender_address``).
+            force_simulation: When True, always run locally in sandbox mode without calling Belo MCP.
 
         Raises:
             UnauthorizedExecutionError: If ``approval`` is missing or invalid.
@@ -133,7 +135,8 @@ class ExecutorService:
             raise TypeError("Float values are forbidden; pass Decimal.")
 
         target_recipient = recipient_address or sender_address
-        is_simulation = self.dry_run or self.mock_mode
+        is_simulation = force_simulation or self.dry_run or self.mock_mode
+        active_mcp_client = BeloMCPClient(mock_mode=True) if is_simulation else self.mcp_client
         tx_hashes: list[str] = []
         executed_steps: list[dict[str, Any]] = []
         belo_approval_url: str | None = None
@@ -150,6 +153,7 @@ class ExecutorService:
                 recipient_address=target_recipient,
                 approval=validated,
                 is_simulation=is_simulation,
+                mcp_client=active_mcp_client,
             )
             tx_hashes.extend(step_result["tx_hashes"])
             executed_steps.append(step_result["audit_entry"])
@@ -178,12 +182,14 @@ class ExecutorService:
         recipient_address: str,
         approval: ValidatedApproval,
         is_simulation: bool,
+        mcp_client: BeloMCPClient | None = None,
     ) -> dict[str, Any]:
         """Execute or simulate an individual :class:`RouteStep`."""
         step_hashes: list[str] = []
         extra_trace: dict[str, Any] = {}
         belo_approval_url: str | None = None
         belo_status: str | None = None
+        active_mcp = mcp_client or self.mcp_client
 
         if step.step_type == "DIRECT_TRANSFER":
             details = step.details if isinstance(step.details, dict) else {}
@@ -195,7 +201,7 @@ class ExecutorService:
 
             if event_type == "BELOTAG_TRANSFER" or belotag:
                 clean_tag = str(belotag or merchant_or_target).lstrip("@$").strip()
-                mcp_result = await self.mcp_client.execute_transfer(
+                mcp_result = await active_mcp.execute_transfer(
                     address=clean_tag,
                     address_type="BELOTAG",
                     amount=amount,
@@ -203,7 +209,7 @@ class ExecutorService:
                 )
             elif event_type == "PIX_PAYMENT" or pix_key:
                 clean_pix = str(pix_key or merchant_or_target).strip()
-                mcp_result = await self.mcp_client.execute_pix_payout(
+                mcp_result = await active_mcp.execute_pix_payout(
                     pix_key=clean_pix,
                     brl_amount=amount,
                 )
@@ -212,7 +218,7 @@ class ExecutorService:
                 is_burn = normalized_recipient.lower() in _DISALLOWED_BURN_ADDRESSES
                 has_external_address = bool(normalized_recipient) and not is_burn
                 if step.from_token != step.to_token and not has_external_address:
-                    mcp_result = await self.mcp_client.execute_swap(
+                    mcp_result = await active_mcp.execute_swap(
                         from_token=step.from_token,
                         to_token=step.to_token,
                         amount=amount,
@@ -224,7 +230,7 @@ class ExecutorService:
                         address_type
                         or _CHAIN_TO_BELO_ADDRESS_TYPE.get(step.chain.lower(), "ARBITRUM_ONE")
                     )
-                    mcp_result = await self.mcp_client.execute_transfer(
+                    mcp_result = await active_mcp.execute_transfer(
                         address=normalized_recipient,
                         address_type=mapped_network,
                         amount=amount,

@@ -33,13 +33,17 @@ import {
   apiRequest,
   computeRouteFeeUsd,
   downloadPdf,
+  type ExecutionMode,
   formatEventTitle,
   formatTargetDisplay,
   formatProposalStatus,
   formatRelativeTime,
+  getExecutionMode,
   getStoredBalances,
   getStoredUser,
   isActionableStatus,
+  isDemoTarget,
+  setExecutionMode as persistExecutionMode,
 } from '@/lib/api'
 import type {
   AlertResponse,
@@ -86,6 +90,22 @@ export function Dashboard() {
   const [liveAccount, setLiveAccount] = useState<BeloLiveAccountResponse | null>(null)
   const [liveLoading, setLiveLoading] = useState(false)
   const [activityTab, setActivityTab] = useState<'proposals' | 'belo_live'>('proposals')
+  const [executionMode, setExecutionModeState] = useState<ExecutionMode>('live')
+
+  useEffect(() => {
+    setExecutionModeState(getExecutionMode())
+  }, [])
+
+  function toggleExecutionMode() {
+    const next: ExecutionMode = executionMode === 'live' ? 'simulation' : 'live'
+    setExecutionModeState(next)
+    persistExecutionMode(next)
+    setNotice(
+      next === 'simulation'
+        ? 'Modo Simulación (Sandbox) activo: las aprobaciones se ejecutarán localmente sin llamar a Belo MCP.'
+        : 'Modo En vivo (Belo MCP) activo: las aprobaciones se enviarán a Belo B2B MCP.',
+    )
+  }
 
   const refreshLiveAccount = useCallback(async () => {
     setLiveLoading(true)
@@ -467,20 +487,57 @@ export function Dashboard() {
           )}
         </div>
 
-        <button
-          type="button"
-          className="button-secondary"
-          disabled={liveLoading}
-          onClick={() => void refreshLiveAccount()}
-          title="Actualizar saldo real de Belo MCP"
-          style={{ padding: '6px 10px', fontSize: 12 }}
-        >
-          <RefreshCw
-            size={13}
-            style={liveLoading ? { animation: 'spin 1s linear infinite' } : undefined}
-          />{' '}
-          {liveLoading ? 'Actualizando…' : '↻'}
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            onClick={toggleExecutionMode}
+            title="Alternar entorno de ejecución al aprobar propuestas"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '6px 11px',
+              borderRadius: 999,
+              fontSize: 11,
+              fontWeight: 700,
+              cursor: 'pointer',
+              border:
+                executionMode === 'live'
+                  ? '1px solid rgba(74, 222, 128, 0.4)'
+                  : '1px solid rgba(250, 204, 21, 0.45)',
+              background:
+                executionMode === 'live'
+                  ? 'rgba(34, 197, 94, 0.16)'
+                  : 'rgba(234, 179, 8, 0.16)',
+              color: executionMode === 'live' ? '#4ade80' : '#facc15',
+            }}
+          >
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: '50%',
+                background: executionMode === 'live' ? '#22c55e' : '#eab308',
+              }}
+            />
+            {executionMode === 'live' ? 'En vivo (Belo MCP)' : 'Simulación (Sandbox)'}
+          </button>
+
+          <button
+            type="button"
+            className="button-secondary"
+            disabled={liveLoading}
+            onClick={() => void refreshLiveAccount()}
+            title="Actualizar saldo real de Belo MCP"
+            style={{ padding: '6px 10px', fontSize: 12 }}
+          >
+            <RefreshCw
+              size={13}
+              style={liveLoading ? { animation: 'spin 1s linear infinite' } : undefined}
+            />{' '}
+            {liveLoading ? 'Actualizando…' : '↻'}
+          </button>
+        </div>
       </section>
 
       <section className="asset-grid" aria-label="Tus activos">
@@ -798,6 +855,7 @@ export function Dashboard() {
                 <ProposalRow
                   key={p.id}
                   proposal={p}
+                  executionMode={executionMode}
                   onQr={() => setQr(p.id)}
                   onDecided={(updated) => {
                     setProposals((prev) =>
@@ -941,11 +999,13 @@ function MagicLinkModal({ proposalId, onClose }: { proposalId: string; onClose: 
 
 function ProposalRow({
   proposal: p,
+  executionMode,
   onQr,
   onDecided,
   onNotice,
 }: {
   proposal: ProposalResponse
+  executionMode: ExecutionMode
   onQr: () => void
   onDecided: (updated: ProposalResponse) => void
   onNotice: (s: string) => void
@@ -956,6 +1016,8 @@ function ProposalRow({
   const ev = p.normalized_event
   const statusInfo = formatProposalStatus(p.status)
   const actionable = isActionableStatus(p.status)
+  const effectiveMode: ExecutionMode =
+    executionMode === 'simulation' || isDemoTarget(ev) ? 'simulation' : 'live'
   const activeRoute = chosenRoute ?? p.selected_route ?? null
   const feeUsd = activeRoute ? getRouteFeeUsd(activeRoute) : computeRouteFeeUsd(p.selected_route)
   const routeLabel = activeRoute ? getRouteProtocolTitle(activeRoute) : ev.to_chain
@@ -969,7 +1031,11 @@ function ProposalRow({
   async function decide(decision: 'APPROVE' | 'REJECT') {
     setBusy(true)
     try {
-      const payload: Record<string, unknown> = { decision, decided_via: 'WEB_UI' }
+      const payload: Record<string, unknown> = {
+        decision,
+        decided_via: 'WEB_UI',
+        execution_mode: executionMode,
+      }
       if (decision === 'APPROVE' && activeRoute?.route_id) {
         payload.selected_route_id = activeRoute.route_id
       }
@@ -1017,7 +1083,31 @@ function ProposalRow({
         <TokenIcon ticker={ev.from_currency} chain={ev.from_chain} />
         <div className="proposal-info">
           <strong>
-            {formatEventTitle(ev.event_type)} <span>· {formatTargetDisplay(ev)}</span>
+            {formatEventTitle(ev.event_type)} <span>· {formatTargetDisplay(ev)}</span>{' '}
+            {actionable && (
+              <span
+                style={{
+                  display: 'inline-block',
+                  marginLeft: 6,
+                  padding: '2px 7px',
+                  borderRadius: 999,
+                  fontSize: 10,
+                  fontWeight: 700,
+                  verticalAlign: 'middle',
+                  background:
+                    effectiveMode === 'live'
+                      ? 'rgba(34, 197, 94, 0.14)'
+                      : 'rgba(234, 179, 8, 0.16)',
+                  color: effectiveMode === 'live' ? '#4ade80' : '#facc15',
+                  border:
+                    effectiveMode === 'live'
+                      ? '1px solid rgba(74, 222, 128, 0.3)'
+                      : '1px solid rgba(250, 204, 21, 0.35)',
+                }}
+              >
+                {effectiveMode === 'live' ? 'En vivo' : 'Simulación'}
+              </span>
+            )}
           </strong>
           <small>{p.human_explanation || p.rule_evaluation_reason}</small>
           <div className="proposal-route">

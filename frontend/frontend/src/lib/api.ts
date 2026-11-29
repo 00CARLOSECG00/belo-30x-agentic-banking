@@ -271,3 +271,29 @@ export function computeRouteFeeUsd(route?: { steps?: { estimated_fee_usd?: strin
   if (!route?.steps?.length) return 0
   return route.steps.reduce((acc, step) => acc + Number(step.estimated_fee_usd ?? 0), 0)
 }
+
+export type ExecutionMode = 'live' | 'simulation'
+
+const EXECUTION_MODE_KEY = 'belo_execution_mode'
+
+export function getExecutionMode(): ExecutionMode {
+  if (typeof window === 'undefined') return 'live'
+  const stored = window.localStorage.getItem(EXECUTION_MODE_KEY)
+  return stored === 'simulation' ? 'simulation' : 'live'
+}
+
+export function setExecutionMode(mode: ExecutionMode): void {
+  if (typeof window === 'undefined') return
+  window.localStorage.setItem(EXECUTION_MODE_KEY, mode)
+}
+
+export function isDemoTarget(ev: {
+  merchant_or_target?: string | null
+  belotag?: string | null
+  pix_key?: string | null
+}): boolean {
+  return [ev.merchant_or_target, ev.belotag, ev.pix_key].some((val) => {
+    const cleaned = (val ?? '').trim().toLowerCase()
+    return cleaned.startsWith('demo_') || cleaned.startsWith('@demo_') || cleaned.startsWith('$demo_')
+  })
+}

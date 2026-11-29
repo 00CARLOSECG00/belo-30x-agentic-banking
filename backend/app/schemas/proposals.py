@@ -62,6 +62,10 @@ class HumanDecisionRequest(BaseModel):
         default=None,
         description="ID opcional de una ruta alternativa de candidate_routes elegida manualmente por el usuario.",
     )
+    execution_mode: Optional[Literal["live", "simulation"]] = Field(
+        default=None,
+        description="Modo de ejecución opcional: 'live' (Belo MCP) o 'simulation' (sandbox local).",
+    )
 
 
 class MagicDecisionRequest(BaseModel):

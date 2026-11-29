@@ -787,6 +787,15 @@ async def _poll_belo_approval(
         )
 
 
+def _is_demo_recipient(event: NormalizedEvent) -> bool:
+    """Return True if the target recipient is explicitly prefixed as a sandbox demo target."""
+    for candidate in (event.merchant_or_target, event.belotag, event.pix_key):
+        cleaned = (candidate or "").strip().lower()
+        if cleaned.startswith(("demo_", "@demo_", "$demo_")):
+            return True
+    return False
+
+
 def _finalize_or_schedule_belo_approval(
     *,
     proposal_id: str,
@@ -796,8 +805,13 @@ def _finalize_or_schedule_belo_approval(
     receipt: ExecutionReceipt,
     selected_route: Optional[RouteOption],
     automatic: bool,
+    execution_mode: Optional[str] = None,
 ) -> ProposalResponse:
     """Persist either EXECUTED immediately or PENDING_APPROVAL + background Belo polling."""
+    audit_metadata = receipt.model_dump(mode="json")
+    if execution_mode:
+        audit_metadata["execution_mode"] = execution_mode
+
     if receipt.belo_status == "AWAITING_BELO_APPROVAL" and receipt.belo_approval_url:
         updated = update_proposal_status(
             proposal_id=proposal_id,
@@ -813,7 +827,7 @@ def _finalize_or_schedule_belo_approval(
             stage="MCP_EXECUTED",
             actor="BELO_MCP",
             summary=_mcp_audit_summary(receipt, automatic=automatic),
-            metadata=receipt.model_dump(mode="json"),
+            metadata=audit_metadata,
         )
         pending_target = _extract_pending_belo_confirm(receipt)
         if pending_target is not None:
@@ -849,7 +863,7 @@ def _finalize_or_schedule_belo_approval(
         stage="MCP_EXECUTED",
         actor="BELO_MCP",
         summary=_mcp_audit_summary(receipt, automatic=automatic),
-        metadata=receipt.model_dump(mode="json"),
+        metadata=audit_metadata,
     )
     return updated
 
@@ -1139,6 +1153,7 @@ _decisions_in_progress: set[str] = set()
 
 
 @app.post("/api/proposals/{proposal_id}/decide", response_model=ProposalResponse)
+@app.post("/api/proposals/{proposal_id}/decision", response_model=ProposalResponse)
 async def decide_proposal(
     proposal_id: str,
     decision_req: HumanDecisionRequest,
@@ -1332,6 +1347,19 @@ async def _apply_decision(
             },
         )
 
+    force_simulation = (
+        decision_req.execution_mode == "simulation"
+        or _is_demo_recipient(proposal.normalized_event)
+    )
+    effective_execution_mode = (
+        "simulation"
+        if force_simulation
+        else (
+            decision_req.execution_mode
+            or ("simulation" if (settings.MOCK_MODE or settings.DRY_RUN) else "live")
+        )
+    )
+
     log_step(
         proposal_id=proposal.id,
         user_id=proposal.user_id,
@@ -1339,13 +1367,14 @@ async def _apply_decision(
         actor="HUMAN",
         summary=(
             f"Usuario decidió {decision_req.decision} vía {decision_req.decided_via} "
-            f"con ruta '{route_to_execute.route_id}'."
+            f"con ruta '{route_to_execute.route_id}' (modo: {effective_execution_mode})."
             + (f" Comentario: {decision_req.user_comment}" if decision_req.user_comment else "")
         ),
         metadata={
             **decision_req.model_dump(mode="json"),
             "auth_method": auth_method,
             "executed_route_id": route_to_execute.route_id,
+            "execution_mode": effective_execution_mode,
         },
     )
 
@@ -1361,6 +1390,7 @@ async def _apply_decision(
             route=route_to_execute,
             amount=proposal.normalized_event.amount,
             approval=approval,
+            force_simulation=force_simulation,
         )
     except UnauthorizedExecutionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -1379,6 +1409,7 @@ async def _apply_decision(
         receipt=receipt,
         selected_route=route_to_execute,
         automatic=False,
+        execution_mode=effective_execution_mode,
     )
 
 
