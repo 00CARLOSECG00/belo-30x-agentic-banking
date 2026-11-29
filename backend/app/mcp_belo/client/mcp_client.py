@@ -93,30 +93,68 @@ _MOCK_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "belo_swap",
-        "description": "Execute a direct currency conversion via Belo liquidity.",
+        "name": "belo_preview_transfer",
+        "description": "Preview an internal ($belotag) or on-chain transfer in Belo.",
         "inputSchema": {
             "type": "object",
-            "required": ["from_currency", "to_currency", "amount"],
+            "required": ["address", "addressType", "quoteAmount", "currency", "quoteCurrency"],
             "properties": {
-                "from_currency": {"type": "string"},
-                "to_currency": {"type": "string"},
-                "amount": {"type": "string"},
+                "address": {"type": "string"},
+                "addressType": {"type": "string"},
+                "quoteAmount": {"type": "string"},
+                "currency": {"type": "string"},
+                "quoteCurrency": {"type": "string"},
             },
         },
     },
     {
-        "name": "belo_withdraw_onchain",
-        "description": "Withdraw supported assets from Belo to an EVM destination address.",
+        "name": "belo_confirm_transfer",
+        "description": "Confirm a previously previewed Belo transfer.",
         "inputSchema": {
             "type": "object",
-            "required": ["currency", "network", "address", "amount"],
+            "required": ["transactionId"],
+            "properties": {"transactionId": {"type": "string"}},
+        },
+    },
+    {
+        "name": "belo_preview_pix_payout",
+        "description": "Preview a PIX payout in BRL.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["address", "amount"],
+            "properties": {"address": {"type": "string"}, "amount": {"type": "string"}},
+        },
+    },
+    {
+        "name": "belo_confirm_pix_payout",
+        "description": "Confirm a previously previewed PIX payout.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["transactionId"],
+            "properties": {"transactionId": {"type": "string"}},
+        },
+    },
+    {
+        "name": "belo_preview_swap",
+        "description": "Preview a direct currency swap via Belo liquidity.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["pairCode", "quoteAmount", "quoteCurrency", "type"],
             "properties": {
-                "currency": {"type": "string"},
-                "network": {"type": "string"},
-                "address": {"type": "string"},
-                "amount": {"type": "string"},
+                "pairCode": {"type": "string"},
+                "quoteAmount": {"type": "string"},
+                "quoteCurrency": {"type": "string"},
+                "type": {"type": "string"},
             },
+        },
+    },
+    {
+        "name": "belo_confirm_swap",
+        "description": "Confirm a previously previewed currency swap.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["transactionId"],
+            "properties": {"transactionId": {"type": "string"}},
         },
     },
 ]
@@ -352,6 +390,169 @@ class BeloMCPClient:
         return await self.call_tool(operation, payload)
 
     @staticmethod
+    def _unwrap_tool_result(response: dict[str, Any]) -> dict[str, Any]:
+        """Normalize MCP ``tools/call`` responses (flat dict, structuredContent, or JSON text content)."""
+        if isinstance(response.get("structuredContent"), dict):
+            return response["structuredContent"]
+        content = response.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    raw_text = str(item.get("text") or "").strip()
+                    if raw_text.startswith("{"):
+                        try:
+                            parsed = json.loads(raw_text)
+                            if isinstance(parsed, dict):
+                                return parsed
+                        except json.JSONDecodeError:
+                            pass
+        return response
+
+    @staticmethod
+    def _normalize_confirm_status(
+        confirm: dict[str, Any], preview: dict[str, Any], is_mock: bool
+    ) -> tuple[str, str | None]:
+        approval_url = (
+            confirm.get("approvalUrl")
+            or confirm.get("confirmationUrl")
+            or confirm.get("belo_approval_url")
+            or preview.get("approvalUrl")
+        )
+        raw_status = str(confirm.get("status") or "").strip().lower()
+        if raw_status == "awaiting_approval" or approval_url:
+            return "AWAITING_BELO_APPROVAL", str(approval_url) if approval_url else None
+        if is_mock or raw_status == "simulated":
+            return "SIMULATED", None
+        return "EXECUTED", None
+
+    async def execute_transfer(
+        self,
+        address: str,
+        address_type: str,
+        amount: float | Decimal,
+        currency: str,
+    ) -> dict[str, Any]:
+        """2-step Belo MCP transfer: ``belo_preview_transfer`` -> ``belo_confirm_transfer``."""
+        amount_str = f"{Decimal(str(amount)):.2f}"
+        preview_raw = await self.call_tool(
+            "belo_preview_transfer",
+            {
+                "address": address,
+                "addressType": address_type,
+                "quoteAmount": amount_str,
+                "currency": currency,
+                "quoteCurrency": currency,
+            },
+        )
+        preview = self._unwrap_tool_result(preview_raw)
+        tx_id = str(
+            preview.get("id")
+            or preview.get("transactionId")
+            or preview.get("reference_id")
+            or ""
+        ).strip()
+        if not tx_id:
+            raise McpBeloError(f"belo_preview_transfer no devolvió id de transacción: {preview}")
+
+        confirm_raw = await self.call_tool("belo_confirm_transfer", {"transactionId": tx_id})
+        confirm = self._unwrap_tool_result(confirm_raw)
+        status, approval_url = self._normalize_confirm_status(confirm, preview, self.mock_mode)
+
+        return {
+            "status": status,
+            "tx_id": tx_id,
+            "tx_hash": confirm.get("txHash") or confirm.get("tx_hash"),
+            "belo_approval_url": approval_url,
+            "fee": preview.get("fee"),
+            "debits": preview.get("debits"),
+            "exchangeRate": preview.get("exchangeRate"),
+            "preview": preview,
+            "confirm": confirm,
+        }
+
+    async def execute_pix_payout(
+        self,
+        pix_key: str,
+        brl_amount: float | Decimal,
+    ) -> dict[str, Any]:
+        """2-step Belo MCP PIX payout: ``belo_preview_pix_payout`` -> ``belo_confirm_pix_payout``."""
+        amount_str = f"{Decimal(str(brl_amount)):.2f}"
+        preview_raw = await self.call_tool(
+            "belo_preview_pix_payout",
+            {
+                "address": pix_key,
+                "amount": amount_str,
+            },
+        )
+        preview = self._unwrap_tool_result(preview_raw)
+        tx_id = str(
+            preview.get("id")
+            or preview.get("transactionId")
+            or preview.get("reference_id")
+            or ""
+        ).strip()
+        if not tx_id:
+            raise McpBeloError(f"belo_preview_pix_payout no devolvió id de transacción: {preview}")
+
+        confirm_raw = await self.call_tool("belo_confirm_pix_payout", {"transactionId": tx_id})
+        confirm = self._unwrap_tool_result(confirm_raw)
+        status, approval_url = self._normalize_confirm_status(confirm, preview, self.mock_mode)
+
+        return {
+            "status": status,
+            "tx_id": tx_id,
+            "tx_hash": confirm.get("txHash") or confirm.get("tx_hash"),
+            "belo_approval_url": approval_url,
+            "recipientName": preview.get("recipientName") or confirm.get("recipientName"),
+            "debits": preview.get("debits"),
+            "preview": preview,
+            "confirm": confirm,
+        }
+
+    async def execute_swap(
+        self,
+        from_token: str,
+        to_token: str,
+        amount: float | Decimal,
+    ) -> dict[str, Any]:
+        """2-step Belo MCP swap: ``belo_preview_swap`` -> ``belo_confirm_swap``."""
+        amount_str = f"{Decimal(str(amount)):.2f}"
+        preview_raw = await self.call_tool(
+            "belo_preview_swap",
+            {
+                "pairCode": f"{from_token}/{to_token}",
+                "quoteAmount": amount_str,
+                "quoteCurrency": from_token,
+                "type": "SELL",
+            },
+        )
+        preview = self._unwrap_tool_result(preview_raw)
+        tx_id = str(
+            preview.get("id")
+            or preview.get("transactionId")
+            or preview.get("reference_id")
+            or ""
+        ).strip()
+        if not tx_id:
+            raise McpBeloError(f"belo_preview_swap no devolvió id de transacción: {preview}")
+
+        confirm_raw = await self.call_tool("belo_confirm_swap", {"transactionId": tx_id})
+        confirm = self._unwrap_tool_result(confirm_raw)
+        status, approval_url = self._normalize_confirm_status(confirm, preview, self.mock_mode)
+
+        return {
+            "status": status,
+            "tx_id": tx_id,
+            "tx_hash": confirm.get("txHash") or confirm.get("tx_hash"),
+            "belo_approval_url": approval_url,
+            "fee": preview.get("fee"),
+            "debits": preview.get("debits"),
+            "exchangeRate": preview.get("exchangeRate"),
+            "preview": preview,
+            "confirm": confirm,
+        }
+
+    @staticmethod
     def _mock_call_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         now_iso = datetime.now(timezone.utc).isoformat()
         if tool_name == "belo_get_balances":
@@ -367,9 +568,33 @@ class BeloMCPClient:
             ]
             return {"mock": True, "timestamp": now_iso, "movements": rows[:limit]}
 
-        # Generic simulated write operation (e.g. belo_swap, belo_withdraw_onchain)
         digest = hashlib.sha256(f"{tool_name}:{arguments}:{now_iso}".encode("utf-8")).hexdigest()
-        amount_str = str(arguments.get("amount", "0"))
+        if tool_name.startswith("belo_preview_"):
+            return {
+                "mock": True,
+                "tool": tool_name,
+                "id": f"belo_prev_{digest[:12]}",
+                "fee": "0.00",
+                "debits": [{"currency": arguments.get("currency") or arguments.get("quoteCurrency") or "BRL", "amount": arguments.get("quoteAmount") or arguments.get("amount") or "0.00"}],
+                "exchangeRate": "1.0",
+                "recipientName": "Destinatario Simulado" if tool_name == "belo_preview_pix_payout" else None,
+                "arguments": arguments,
+                "timestamp": now_iso,
+            }
+
+        if tool_name.startswith("belo_confirm_"):
+            tx_id = str(arguments.get("transactionId") or f"belo_sim_{digest[:12]}")
+            return {
+                "mock": True,
+                "tool": tool_name,
+                "id": tx_id,
+                "status": "SIMULATED",
+                "tx_hash": f"0x{digest}",
+                "timestamp": now_iso,
+            }
+
+        # Generic simulated write operation
+        amount_str = str(arguments.get("amount") or arguments.get("quoteAmount") or "0")
         try:
             Decimal(amount_str)
         except Exception:

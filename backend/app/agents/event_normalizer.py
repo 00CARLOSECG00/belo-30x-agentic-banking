@@ -27,6 +27,8 @@ _VALID_EVENT_TYPES = {
     "SWAP",
     "BRIDGE",
     "INCOME_RECEIVED",
+    "BELOTAG_TRANSFER",
+    "PIX_PAYMENT",
 }
 _VALID_CATEGORIES = {
     "SUBSCRIPTION",
@@ -36,6 +38,19 @@ _VALID_CATEGORIES = {
     "TRANSFER",
     "INCOME",
     "OTHER",
+}
+_CHAIN_TO_BELO_ADDRESS_TYPE = {
+    "polygon": "POLYGON",
+    "arbitrum": "ARBITRUM_ONE",
+    "arbitrum_one": "ARBITRUM_ONE",
+    "ethereum": "ETHEREUM",
+    "base": "BASE",
+    "solana": "SOLANA",
+    "tron": "TRON",
+    "bsc": "BSC",
+    "optimism": "OPTIMISM",
+    "avalanche": "AVALANCHE",
+    "bitcoin": "BITCOIN",
 }
 _KNOWN_CHAINS = ("arbitrum", "base", "polygon", "ethereum", "avalanche")
 _KNOWN_CURRENCIES = {
@@ -53,23 +68,31 @@ _KNOWN_CURRENCIES = {
     "chlt": "CHLt",
     "bolt": "BOLt",
     "ars": "ARS",
+    "brl": "BRL",
+    "reales": "BRL",
 }
 
 _SYSTEM_PROMPT = """Eres un normalizador financiero estricto para Belo & Twin Stablecoins.
-Recibes un evento crudo (texto en español o JSON de alerta MCP/Belo) y debes devolver ÚNICAMENTE un objeto JSON válido con exactamente estas claves:
+Recibes un evento crudo (texto en español o JSON de alerta MCP/Belo) y debes devolver ÚNICAMENTE un objeto JSON válido con estas claves:
 - "source": uno de ["USER_PROMPT", "BELO_INCOMING", "MCP_ALERT"]
-- "event_type": uno de ["PAYMENT", "SAVING", "INVESTMENT", "SWAP", "BRIDGE", "INCOME_RECEIVED"]
+- "event_type": uno de ["PAYMENT", "SAVING", "INVESTMENT", "SWAP", "BRIDGE", "INCOME_RECEIVED", "BELOTAG_TRANSFER", "PIX_PAYMENT"]
 - "amount": número o string decimal estrictamente mayor a 0 (ej: "35.00")
-- "from_currency": moneda/token origen (ej: "USDT", "USDC", "ARGt", "MEXt", "COLt", "ARS")
-- "to_currency": moneda/token destino (ej: "USDT", "ARGt", "BRAt")
+- "from_currency": moneda/token origen (ej: "USDT", "USDC", "ARGt", "MEXt", "COLt", "ARS", "BRL")
+- "to_currency": moneda/token destino (ej: "USDT", "ARGt", "BRAt", "BRL")
 - "from_chain": red origen en minúsculas ("arbitrum", "base", "polygon", "ethereum", "avalanche"). Default: "arbitrum"
 - "to_chain": red destino en minúsculas. Default: igual a from_chain
-- "merchant_or_target": comercio, $belotag, pool Curve o vault Morpho (ej: "AWS", "Netflix", "Cliente Freelance", "Curve + LayerZero")
+- "merchant_or_target": comercio, $belotag, llave PIX, pool Curve o vault Morpho
+- "belotag": string | null (si envía a un @belotag o $belotag, el tag limpio SIN el @ o $ inicial; si no, null)
+- "pix_key": string | null (si es pago PIX, la llave CPF/CNPJ/email/teléfono/EVP o QR PIX; si no, null)
+- "address_type": string | null (enum de Belo MCP: "BELOTAG", "EMAIL", "POLYGON", "ARBITRUM_ONE", "ETHEREUM", "BASE", "SOLANA", "TRON", "BSC", "OPTIMISM", "AVALANCHE", "BITCOIN", "CVU", "CBU", "ALIAS")
 - "category": uno de ["SUBSCRIPTION", "SERVICES", "SAVINGS", "DEFI_YIELD", "TRANSFER", "INCOME", "OTHER"]
 - "is_recurring": booleano (true si es suscripción o cobro recurrente mensual)
 - "confidence_score": decimal entre 0 y 1 (ej: "0.95")
 
 Reglas:
+- Si el usuario menciona enviar a un @belotag, $belotag o tag de Belo -> event_type="BELOTAG_TRANSFER", belotag sin el @/$ inicial, address_type="BELOTAG".
+- Si el usuario menciona pagar por PIX, llave PIX o BRL -> event_type="PIX_PAYMENT", pix_key con la llave/QR y from_currency="BRL" (y to_currency="BRL").
+- Mapea redes blockchain a los enums exactos de Belo en address_type (polygon -> "POLYGON", arbitrum -> "ARBITRUM_ONE", ethereum -> "ETHEREUM", base -> "BASE", solana -> "SOLANA", tron -> "TRON").
 - Si el usuario dice "me llegaron", "recibí", "ingreso", "cobré", usa event_type="INCOME_RECEIVED" y category="INCOME".
 - Si es un puente entre redes distintas (ej. Arbitrum -> Base), usa event_type="BRIDGE" (o "SWAP" si también cambia moneda).
 - Si menciona Morpho o yield/rendimiento/inversión, usa event_type="INVESTMENT" y category="DEFI_YIELD".
@@ -121,6 +144,31 @@ def _normalize_from_dict(raw_event: RawEventInput, data: dict[str, Any]) -> Norm
     except (InvalidOperation, ValueError):
         confidence = Decimal("0.90")
 
+    belotag_raw = data.get("belotag")
+    belotag = str(belotag_raw).strip().lstrip("@$") if belotag_raw else None
+    if belotag == "":
+        belotag = None
+    pix_raw = data.get("pix_key")
+    pix_key = str(pix_raw).strip() if pix_raw else None
+    if pix_key == "":
+        pix_key = None
+    addr_type_raw = data.get("address_type")
+    address_type = str(addr_type_raw).strip().upper() if addr_type_raw else None
+
+    if event_type == "BELOTAG_TRANSFER":
+        if not belotag and merchant:
+            belotag = merchant.lstrip("@$").strip()
+        if belotag and not merchant.startswith("@"):
+            merchant = f"@{belotag}"
+        address_type = address_type or "BELOTAG"
+    elif event_type == "PIX_PAYMENT":
+        if not pix_key and merchant:
+            pix_key = merchant
+        if not address_type:
+            address_type = "PIX"
+    elif not address_type:
+        address_type = _CHAIN_TO_BELO_ADDRESS_TYPE.get(to_chain)
+
     return NormalizedEvent(
         source=raw_event.source,
         event_type=event_type,  # type: ignore[arg-type]
@@ -130,6 +178,9 @@ def _normalize_from_dict(raw_event: RawEventInput, data: dict[str, Any]) -> Norm
         from_chain=from_chain,
         to_chain=to_chain,
         merchant_or_target=merchant,
+        belotag=belotag,
+        pix_key=pix_key,
+        address_type=address_type,
         category=category,  # type: ignore[arg-type]
         is_recurring=bool(data.get("is_recurring", False)),
         confidence_score=confidence,
@@ -171,6 +222,7 @@ def _heuristic_fallback(raw_event: RawEventInput) -> NormalizedEvent:
         (r"\bchlt\b", "CHLt"),
         (r"\bbolt\b", "BOLt"),
         (r"\bars\b", "ARS"),
+        (r"\bbrl\b|\breales\b", "BRL"),
         (r"\busd\b|\bd[oó]lares\b", "USDT"),
     ]:
         if re.search(token_pattern, lower) and canonical not in found_currencies:
@@ -196,15 +248,20 @@ def _heuristic_fallback(raw_event: RawEventInput) -> NormalizedEvent:
     )
 
     # Detect merchant / target
+    belotag_val: str | None = None
+    pix_val: str | None = None
+    address_type_val: str | None = _CHAIN_TO_BELO_ADDRESS_TYPE.get(to_chain)
+
     merchant = "Comercio Externo"
     for known_merchant in ("AWS", "Netflix", "Spotify", "BelotagTrusted"):
         if known_merchant.lower() in lower:
             merchant = known_merchant
             break
     else:
-        belotag_match = re.search(r"(\$[a-zA-Z0-9_.-]+)", text)
+        belotag_match = re.search(r"([@$][a-zA-Z0-9_.-]+)", text)
         if belotag_match:
             merchant = belotag_match.group(1)
+            belotag_val = merchant.lstrip("@$")
         elif "morpho" in lower:
             merchant = "Morpho Vault"
         elif "curve" in lower and ("layerzero" in lower or from_chain != to_chain):
@@ -220,6 +277,19 @@ def _heuristic_fallback(raw_event: RawEventInput) -> NormalizedEvent:
     ):
         event_type = "INCOME_RECEIVED"
         category = "INCOME"
+    elif "pix" in lower:
+        event_type = "PIX_PAYMENT"
+        category = "TRANSFER"
+        pix_match = re.search(r"(?:pix[:\s]+)([a-zA-Z0-9@._+-]+)", text, flags=re.IGNORECASE)
+        pix_val = pix_match.group(1) if pix_match else merchant
+        merchant = pix_val
+        from_currency = "BRL"
+        to_currency = "BRL"
+        address_type_val = "PIX"
+    elif belotag_val is not None:
+        event_type = "BELOTAG_TRANSFER"
+        category = "TRANSFER"
+        address_type_val = "BELOTAG"
     elif any(kw in lower for kw in ("morpho", "vault", "invert", "rendimiento", "yield", "apy")):
         event_type = "INVESTMENT"
         category = "DEFI_YIELD"
@@ -249,6 +319,9 @@ def _heuristic_fallback(raw_event: RawEventInput) -> NormalizedEvent:
         from_chain=from_chain,
         to_chain=to_chain,
         merchant_or_target=merchant,
+        belotag=belotag_val,
+        pix_key=pix_val,
+        address_type=address_type_val,
         category=category,  # type: ignore[arg-type]
         is_recurring=is_recurring,
         confidence_score=Decimal("0.82"),

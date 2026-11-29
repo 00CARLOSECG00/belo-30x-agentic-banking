@@ -20,6 +20,19 @@ _DISALLOWED_BURN_ADDRESSES: frozenset[str] = frozenset(
         "0x0000000000000000000000000000000000000000",
     }
 )
+_CHAIN_TO_BELO_ADDRESS_TYPE: dict[str, str] = {
+    "polygon": "POLYGON",
+    "arbitrum": "ARBITRUM_ONE",
+    "arbitrum_one": "ARBITRUM_ONE",
+    "ethereum": "ETHEREUM",
+    "base": "BASE",
+    "solana": "SOLANA",
+    "tron": "TRON",
+    "bsc": "BSC",
+    "optimism": "OPTIMISM",
+    "avalanche": "AVALANCHE",
+    "bitcoin": "BITCOIN",
+}
 
 
 def _parse_bool_env(name: str, default: bool) -> bool:
@@ -123,6 +136,8 @@ class ExecutorService:
         is_simulation = self.dry_run or self.mock_mode
         tx_hashes: list[str] = []
         executed_steps: list[dict[str, Any]] = []
+        belo_approval_url: str | None = None
+        belo_status: str | None = None
         now = datetime.now(timezone.utc)
 
         for idx, step in enumerate(route.steps, start=1):
@@ -138,12 +153,18 @@ class ExecutorService:
             )
             tx_hashes.extend(step_result["tx_hashes"])
             executed_steps.append(step_result["audit_entry"])
+            if step_result.get("belo_approval_url"):
+                belo_approval_url = str(step_result["belo_approval_url"])
+            if step_result.get("belo_status"):
+                belo_status = str(step_result["belo_status"])
 
         return ExecutionReceipt(
             proposal_id=proposal_id,
             status="SIMULATED" if is_simulation else "EXECUTED",
             tx_hashes=tx_hashes,
             executed_steps=executed_steps,
+            belo_approval_url=belo_approval_url,
+            belo_status=belo_status,
             timestamp=now,
         )
 
@@ -161,34 +182,63 @@ class ExecutorService:
         """Execute or simulate an individual :class:`RouteStep`."""
         step_hashes: list[str] = []
         extra_trace: dict[str, Any] = {}
+        belo_approval_url: str | None = None
+        belo_status: str | None = None
 
         if step.step_type == "DIRECT_TRANSFER":
-            operation = "belo_swap" if step.from_token != step.to_token else "belo_withdraw_onchain"
-            if not is_simulation and operation == "belo_withdraw_onchain":
-                normalized_recipient = (recipient_address or "").strip().lower()
-                if not normalized_recipient or normalized_recipient in _DISALLOWED_BURN_ADDRESSES:
-                    raise McpBeloError(
-                        "Retiro on-chain real bloqueado: falta una dirección destino válida (recipient_address)."
+            details = step.details if isinstance(step.details, dict) else {}
+            event_type = str(details.get("event_type") or "").upper()
+            belotag = details.get("belotag")
+            pix_key = details.get("pix_key")
+            address_type = details.get("address_type")
+            merchant_or_target = str(details.get("merchant_or_target") or "")
+
+            if event_type == "BELOTAG_TRANSFER" or belotag:
+                clean_tag = str(belotag or merchant_or_target).lstrip("@$").strip()
+                mcp_result = await self.mcp_client.execute_transfer(
+                    address=clean_tag,
+                    address_type="BELOTAG",
+                    amount=amount,
+                    currency=step.from_token,
+                )
+            elif event_type == "PIX_PAYMENT" or pix_key:
+                clean_pix = str(pix_key or merchant_or_target).strip()
+                mcp_result = await self.mcp_client.execute_pix_payout(
+                    pix_key=clean_pix,
+                    brl_amount=amount,
+                )
+            else:
+                normalized_recipient = (recipient_address or "").strip()
+                is_burn = normalized_recipient.lower() in _DISALLOWED_BURN_ADDRESSES
+                has_external_address = bool(normalized_recipient) and not is_burn
+                if step.from_token != step.to_token and not has_external_address:
+                    mcp_result = await self.mcp_client.execute_swap(
+                        from_token=step.from_token,
+                        to_token=step.to_token,
+                        amount=amount,
                     )
-            mcp_result = await self.mcp_client.execute_operation(
-                operation=operation,
-                payload={
-                    "proposal_id": proposal_id,
-                    "from_currency": step.from_token,
-                    "to_currency": step.to_token,
-                    "amount": str(amount),
-                    "chain": step.chain,
-                    "recipient": recipient_address,
-                    "approved_by": approval.approved_by,
-                    "signature_hash": approval.signature_hash,
-                    "dry_run": is_simulation,
-                },
-            )
+                else:
+                    if not is_simulation and (not normalized_recipient or is_burn):
+                        raise McpBeloError("Dirección burn no permitida en modo en vivo")
+                    mapped_network = str(
+                        address_type
+                        or _CHAIN_TO_BELO_ADDRESS_TYPE.get(step.chain.lower(), "ARBITRUM_ONE")
+                    )
+                    mcp_result = await self.mcp_client.execute_transfer(
+                        address=normalized_recipient,
+                        address_type=mapped_network,
+                        amount=amount,
+                        currency=step.from_token,
+                    )
+
             tx_hash = str(
                 mcp_result.get("tx_hash")
+                or mcp_result.get("tx_id")
                 or self._deterministic_sim_hash(proposal_id, step_index, "belo_mcp")
             )
             step_hashes.append(tx_hash)
+            belo_approval_url = mcp_result.get("belo_approval_url")
+            belo_status = mcp_result.get("status")
             extra_trace["mcp_response"] = mcp_result
 
         elif step.step_type == "BRIDGE_LZ":
@@ -234,7 +284,12 @@ class ExecutorService:
             "tx_hashes": step_hashes,
             **extra_trace,
         }
-        return {"tx_hashes": step_hashes, "audit_entry": audit_entry}
+        return {
+            "tx_hashes": step_hashes,
+            "audit_entry": audit_entry,
+            "belo_approval_url": belo_approval_url,
+            "belo_status": belo_status,
+        }
 
     @staticmethod
     def _deterministic_sim_hash(proposal_id: str, step_index: int, action: str) -> str:

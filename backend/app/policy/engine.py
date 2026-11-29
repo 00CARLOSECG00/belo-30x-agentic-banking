@@ -21,7 +21,7 @@ _HUNDRED = Decimal("100")
 
 # Operaciones que sacan plata de la cuenta: cuentan para presupuesto mensual y reserva mínima.
 # SWAP, BRIDGE, SAVING e INVESTMENT mueven valor dentro del portafolio del usuario.
-OUTFLOW_EVENT_TYPES: frozenset[str] = frozenset({"PAYMENT"})
+OUTFLOW_EVENT_TYPES: frozenset[str] = frozenset({"PAYMENT", "BELOTAG_TRANSFER", "PIX_PAYMENT"})
 
 
 class PolicyContext(BaseModel):

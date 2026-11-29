@@ -240,6 +240,14 @@ class ExecutionReceipt(BaseModel):
         default_factory=list,
         description="Per-step execution trace for compliance and auditing.",
     )
+    belo_approval_url: str | None = Field(
+        default=None,
+        description="Optional Belo app approval URL when transaction awaits user confirmation in Belo.",
+    )
+    belo_status: str | None = Field(
+        default=None,
+        description="Optional granular Belo MCP status (e.g. 'EXECUTED', 'AWAITING_BELO_APPROVAL').",
+    )
     timestamp: datetime = Field(..., description="UTC timestamp of execution completion.")
 
 
