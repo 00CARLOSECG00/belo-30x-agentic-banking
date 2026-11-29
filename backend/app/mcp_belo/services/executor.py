@@ -239,6 +239,12 @@ class ExecutorService:
             step_hashes.append(tx_hash)
             belo_approval_url = mcp_result.get("belo_approval_url")
             belo_status = mcp_result.get("status")
+            if belo_status == "AWAITING_BELO_APPROVAL":
+                extra_trace["belo_status"] = "AWAITING_BELO_APPROVAL"
+                if belo_approval_url:
+                    extra_trace["belo_approval_url"] = str(belo_approval_url)
+            elif belo_status:
+                extra_trace["belo_status"] = str(belo_status)
             extra_trace["mcp_response"] = mcp_result
 
         elif step.step_type == "BRIDGE_LZ":

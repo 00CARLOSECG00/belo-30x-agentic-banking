@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -19,6 +20,39 @@ from ..exceptions import McpBeloError
 _DEFAULT_MCP_URL = "https://b2b.belo.app/mcp"
 _PROTOCOL_VERSION = "2025-03-26"
 _CLIENT_INFO = {"name": "belo-30x", "version": "1.0.0"}
+_BIFROST_URL_RE = re.compile(r"https://bifrost\.belo\.app/oauth/consent/[^\s\"']+")
+_URL_RE = re.compile(r"https://[^\s\"'<>)\]]+")
+_CANONICAL_BELO_CURRENCY: dict[str, str] = {
+    "COP": "COLt",
+    "COL": "COLt",
+    "COLT": "COLt",
+    "ARS": "ARGt",
+    "ARG": "ARGt",
+    "ARGT": "ARGt",
+    "BRL": "BRAt",
+    "BRA": "BRAt",
+    "BRAT": "BRAt",
+    "MXN": "MEXt",
+    "MEX": "MEXt",
+    "MEXT": "MEXt",
+    "CLP": "CHLt",
+    "CHL": "CHLt",
+    "CHLT": "CHLt",
+    "BOB": "BOLt",
+    "BOL": "BOLt",
+    "BOLT": "BOLt",
+    "PEN": "PERt",
+    "PER": "PERt",
+    "PERT": "PERt",
+}
+
+
+def _canonical_belo_currency(code: str) -> str:
+    """Map fiat/alias currency codes to official Belo MCP token codes."""
+    cleaned = str(code or "").strip()
+    if not cleaned:
+        return cleaned
+    return _CANONICAL_BELO_CURRENCY.get(cleaned.upper(), cleaned)
 
 
 def _parse_bool_env(name: str, default: bool) -> bool:
@@ -390,6 +424,20 @@ class BeloMCPClient:
         return await self.call_tool(operation, payload)
 
     @staticmethod
+    def _extract_text_from_response(response: dict[str, Any]) -> str:
+        """Collect all text blocks from an MCP ``tools/call`` response."""
+        content = response.get("content")
+        if not isinstance(content, list):
+            return ""
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                text = str(item.get("text") or "").strip()
+                if text:
+                    parts.append(text)
+        return "\n".join(parts)
+
+    @staticmethod
     def _unwrap_tool_result(response: dict[str, Any]) -> dict[str, Any]:
         """Normalize MCP ``tools/call`` responses (flat dict, structuredContent, or JSON text content)."""
         if isinstance(response.get("structuredContent"), dict):
@@ -408,22 +456,134 @@ class BeloMCPClient:
                             pass
         return response
 
+    @classmethod
+    def _is_tool_error(
+        cls, raw_response: dict[str, Any], unwrapped: dict[str, Any] | None = None
+    ) -> bool:
+        return bool(raw_response.get("isError")) or bool((unwrapped or {}).get("isError"))
+
+    @classmethod
+    def _extract_error_message(
+        cls, raw_response: dict[str, Any], unwrapped: dict[str, Any] | None = None
+    ) -> str:
+        payload = unwrapped if unwrapped is not None else raw_response
+        for candidate in (payload, raw_response):
+            if isinstance(candidate, dict):
+                for key in ("error", "message", "detail"):
+                    val = candidate.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+        raw_text = cls._extract_text_from_response(raw_response)
+        if raw_text:
+            return raw_text
+        return json.dumps(payload, ensure_ascii=False)
+
     @staticmethod
-    def _normalize_confirm_status(
-        confirm: dict[str, Any], preview: dict[str, Any], is_mock: bool
-    ) -> tuple[str, str | None]:
+    def _extract_tx_id(raw_response: dict[str, Any], unwrapped: dict[str, Any]) -> str:
+        structured = raw_response.get("structuredContent")
+        candidates: list[Any] = [
+            structured.get("id") if isinstance(structured, dict) else None,
+            unwrapped.get("id"),
+            unwrapped.get("transactionId"),
+            unwrapped.get("reference_id"),
+        ]
+        for candidate in candidates:
+            if candidate is not None and str(candidate).strip():
+                return str(candidate).strip()
+        return ""
+
+    @classmethod
+    def _extract_approval_url(
+        cls,
+        confirm: dict[str, Any],
+        preview: dict[str, Any],
+        raw_confirm: dict[str, Any] | None = None,
+    ) -> str | None:
+        raw_text = cls._extract_text_from_response(raw_confirm or {})
+        serialized_confirm = json.dumps(confirm, ensure_ascii=False)
+        serialized_raw = json.dumps(raw_confirm, ensure_ascii=False) if raw_confirm else ""
+        for source_text in (raw_text, serialized_confirm, serialized_raw):
+            if not source_text:
+                continue
+            bifrost_match = _BIFROST_URL_RE.search(source_text)
+            if bifrost_match:
+                return bifrost_match.group(0).rstrip(".,;:)")
+
         approval_url = (
             confirm.get("approvalUrl")
             or confirm.get("confirmationUrl")
             or confirm.get("belo_approval_url")
+            or confirm.get("approval_url")
+            or confirm.get("url")
             or preview.get("approvalUrl")
         )
+        if approval_url:
+            return str(approval_url)
+
+        for source_text in (raw_text, serialized_confirm):
+            if not source_text:
+                continue
+            match = _URL_RE.search(source_text)
+            if match:
+                return match.group(0).rstrip(".,;:")
+        return None
+
+    @classmethod
+    def _is_approval_required(
+        cls,
+        raw_confirm: dict[str, Any],
+        confirm: dict[str, Any],
+        preview: dict[str, Any],
+    ) -> bool:
+        raw_text = cls._extract_text_from_response(raw_confirm)
+        combined = " ".join(
+            [
+                raw_text,
+                json.dumps(confirm, ensure_ascii=False),
+                json.dumps(raw_confirm, ensure_ascii=False),
+            ]
+        )
+        if "approval_required" in combined.lower():
+            return True
+        return bool(_BIFROST_URL_RE.search(combined))
+
+    @classmethod
+    def _normalize_confirm_status(
+        cls,
+        confirm: dict[str, Any],
+        preview: dict[str, Any],
+        is_mock: bool,
+        raw_confirm: dict[str, Any] | None = None,
+    ) -> tuple[str, str | None]:
+        approval_url = cls._extract_approval_url(confirm, preview, raw_confirm)
+        raw_text = cls._extract_text_from_response(raw_confirm or {})
         raw_status = str(confirm.get("status") or "").strip().lower()
-        if raw_status == "awaiting_approval" or approval_url:
-            return "AWAITING_BELO_APPROVAL", str(approval_url) if approval_url else None
+        if (
+            raw_status == "awaiting_approval"
+            or "awaiting_approval" in raw_text.lower()
+            or "approval_required" in raw_text.lower()
+            or bool(approval_url)
+        ):
+            return "AWAITING_BELO_APPROVAL", approval_url
         if is_mock or raw_status == "simulated":
             return "SIMULATED", None
         return "EXECUTED", None
+
+    def _resolve_confirm_step(
+        self,
+        confirm_raw: dict[str, Any],
+        preview: dict[str, Any],
+    ) -> tuple[str, str | None, dict[str, Any]]:
+        confirm = self._unwrap_tool_result(confirm_raw)
+        if self._is_tool_error(confirm_raw, confirm):
+            if self._is_approval_required(confirm_raw, confirm, preview):
+                approval_url = self._extract_approval_url(confirm, preview, confirm_raw)
+                return "AWAITING_BELO_APPROVAL", approval_url, confirm
+            raise McpBeloError(self._extract_error_message(confirm_raw, confirm))
+        status, approval_url = self._normalize_confirm_status(
+            confirm, preview, self.mock_mode, raw_confirm=confirm_raw
+        )
+        return status, approval_url, confirm
 
     async def execute_transfer(
         self,
@@ -433,6 +593,7 @@ class BeloMCPClient:
         currency: str,
     ) -> dict[str, Any]:
         """2-step Belo MCP transfer: ``belo_preview_transfer`` -> ``belo_confirm_transfer``."""
+        currency_c = _canonical_belo_currency(currency)
         amount_str = f"{Decimal(str(amount)):.2f}"
         preview_raw = await self.call_tool(
             "belo_preview_transfer",
@@ -440,29 +601,30 @@ class BeloMCPClient:
                 "address": address,
                 "addressType": address_type,
                 "quoteAmount": amount_str,
-                "currency": currency,
-                "quoteCurrency": currency,
+                "currency": currency_c,
+                "quoteCurrency": currency_c,
             },
         )
         preview = self._unwrap_tool_result(preview_raw)
-        tx_id = str(
-            preview.get("id")
-            or preview.get("transactionId")
-            or preview.get("reference_id")
-            or ""
-        ).strip()
+        if self._is_tool_error(preview_raw, preview):
+            raise McpBeloError(self._extract_error_message(preview_raw, preview))
+        tx_id = self._extract_tx_id(preview_raw, preview)
         if not tx_id:
-            raise McpBeloError(f"belo_preview_transfer no devolvió id de transacción: {preview}")
+            raise McpBeloError(
+                f"belo_preview_transfer no devolvió id de transacción: "
+                f"{self._extract_error_message(preview_raw, preview)}"
+            )
 
-        confirm_raw = await self.call_tool("belo_confirm_transfer", {"transactionId": tx_id})
-        confirm = self._unwrap_tool_result(confirm_raw)
-        status, approval_url = self._normalize_confirm_status(confirm, preview, self.mock_mode)
+        confirm_tool = "belo_confirm_transfer"
+        confirm_raw = await self.call_tool(confirm_tool, {"transactionId": tx_id})
+        status, approval_url, confirm = self._resolve_confirm_step(confirm_raw, preview)
 
         return {
             "status": status,
             "tx_id": tx_id,
             "tx_hash": confirm.get("txHash") or confirm.get("tx_hash"),
             "belo_approval_url": approval_url,
+            "confirm_tool": confirm_tool,
             "fee": preview.get("fee"),
             "debits": preview.get("debits"),
             "exchangeRate": preview.get("exchangeRate"),
@@ -485,24 +647,25 @@ class BeloMCPClient:
             },
         )
         preview = self._unwrap_tool_result(preview_raw)
-        tx_id = str(
-            preview.get("id")
-            or preview.get("transactionId")
-            or preview.get("reference_id")
-            or ""
-        ).strip()
+        if self._is_tool_error(preview_raw, preview):
+            raise McpBeloError(self._extract_error_message(preview_raw, preview))
+        tx_id = self._extract_tx_id(preview_raw, preview)
         if not tx_id:
-            raise McpBeloError(f"belo_preview_pix_payout no devolvió id de transacción: {preview}")
+            raise McpBeloError(
+                f"belo_preview_pix_payout no devolvió id de transacción: "
+                f"{self._extract_error_message(preview_raw, preview)}"
+            )
 
-        confirm_raw = await self.call_tool("belo_confirm_pix_payout", {"transactionId": tx_id})
-        confirm = self._unwrap_tool_result(confirm_raw)
-        status, approval_url = self._normalize_confirm_status(confirm, preview, self.mock_mode)
+        confirm_tool = "belo_confirm_pix_payout"
+        confirm_raw = await self.call_tool(confirm_tool, {"transactionId": tx_id})
+        status, approval_url, confirm = self._resolve_confirm_step(confirm_raw, preview)
 
         return {
             "status": status,
             "tx_id": tx_id,
             "tx_hash": confirm.get("txHash") or confirm.get("tx_hash"),
             "belo_approval_url": approval_url,
+            "confirm_tool": confirm_tool,
             "recipientName": preview.get("recipientName") or confirm.get("recipientName"),
             "debits": preview.get("debits"),
             "preview": preview,
@@ -516,41 +679,83 @@ class BeloMCPClient:
         amount: float | Decimal,
     ) -> dict[str, Any]:
         """2-step Belo MCP swap: ``belo_preview_swap`` -> ``belo_confirm_swap``."""
+        from_c = _canonical_belo_currency(from_token)
+        to_c = _canonical_belo_currency(to_token)
         amount_str = f"{Decimal(str(amount)):.2f}"
         preview_raw = await self.call_tool(
             "belo_preview_swap",
             {
-                "pairCode": f"{from_token}/{to_token}",
+                "pairCode": f"{from_c}/{to_c}",
                 "quoteAmount": amount_str,
-                "quoteCurrency": from_token,
+                "quoteCurrency": from_c,
                 "type": "SELL",
             },
         )
         preview = self._unwrap_tool_result(preview_raw)
-        tx_id = str(
-            preview.get("id")
-            or preview.get("transactionId")
-            or preview.get("reference_id")
-            or ""
-        ).strip()
+        if self._is_tool_error(preview_raw, preview):
+            raise McpBeloError(self._extract_error_message(preview_raw, preview))
+        tx_id = self._extract_tx_id(preview_raw, preview)
         if not tx_id:
-            raise McpBeloError(f"belo_preview_swap no devolvió id de transacción: {preview}")
+            raise McpBeloError(
+                f"belo_preview_swap no devolvió id de transacción: "
+                f"{self._extract_error_message(preview_raw, preview)}"
+            )
 
-        confirm_raw = await self.call_tool("belo_confirm_swap", {"transactionId": tx_id})
-        confirm = self._unwrap_tool_result(confirm_raw)
-        status, approval_url = self._normalize_confirm_status(confirm, preview, self.mock_mode)
+        # Confirm immediately within the 60s quote window without blocking on mobile approval.
+        confirm_tool = "belo_confirm_swap"
+        confirm_raw = await self.call_tool(confirm_tool, {"transactionId": tx_id})
+        status, approval_url, confirm = self._resolve_confirm_step(confirm_raw, preview)
 
         return {
             "status": status,
             "tx_id": tx_id,
             "tx_hash": confirm.get("txHash") or confirm.get("tx_hash"),
             "belo_approval_url": approval_url,
+            "confirm_tool": confirm_tool,
             "fee": preview.get("fee"),
             "debits": preview.get("debits"),
             "exchangeRate": preview.get("exchangeRate"),
             "preview": preview,
             "confirm": confirm,
         }
+
+    async def wait_for_approval(
+        self,
+        confirm_tool: str,
+        tx_id: str,
+        *,
+        max_attempts: int = 12,
+        delay_seconds: float = 5.0,
+    ) -> dict[str, Any]:
+        """Poll Belo MCP confirm tool with ``waitForApproval=True`` until finalized."""
+        for attempt in range(1, max_attempts + 1):
+            try:
+                confirm_raw = await self.call_tool(
+                    confirm_tool,
+                    {"transactionId": tx_id, "waitForApproval": True},
+                )
+            except McpBeloError as exc:
+                if "timed out" in str(exc).lower() or "timeout" in str(exc).lower():
+                    if attempt < max_attempts:
+                        await asyncio.sleep(delay_seconds)
+                        continue
+                raise
+
+            status, _, confirm = self._resolve_confirm_step(confirm_raw, {})
+            if status != "AWAITING_BELO_APPROVAL":
+                return {
+                    "status": status,
+                    "tx_id": tx_id,
+                    "tx_hash": confirm.get("txHash") or confirm.get("tx_hash"),
+                    "confirm_tool": confirm_tool,
+                    "confirm": confirm,
+                }
+            if attempt < max_attempts:
+                await asyncio.sleep(delay_seconds)
+
+        raise McpBeloError(
+            f"{confirm_tool} ({tx_id}) sigue pendiente de aprobación en Belo tras {max_attempts} intentos."
+        )
 
     @staticmethod
     def _mock_call_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:

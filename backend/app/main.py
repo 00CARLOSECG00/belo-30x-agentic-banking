@@ -51,7 +51,7 @@ from app.db.repositories import (
 from app.db.session import get_supabase_last_error, is_memory_fallback
 from app.mcp_belo.client.price_client import BeloPriceClient
 from app.mcp_belo.exceptions import UnauthorizedExecutionError, UnsupportedRouteError
-from app.mcp_belo.schemas.models import RouteOption, RouteStep
+from app.mcp_belo.schemas.models import ExecutionReceipt, RouteOption, RouteStep
 from app.mcp_belo.services.executor import ExecutorService
 from app.mcp_belo.services.router import RoutingService
 from app.notifications import telegram
@@ -666,24 +666,14 @@ async def _process_event_pipeline(
             amount=normalized.amount,
             approval=approval,
         )
-        proposal = update_proposal_status(
+        proposal = _finalize_or_schedule_belo_approval(
             proposal_id=proposal.id,
-            status="EXECUTED",
+            user_id=raw_event.user_id,
             approval_mode="AUTO_RULE",
             signature=approval.signature_hash,
             receipt=receipt,
-        )
-        apply_proposal_to_balances(raw_event.user_id, proposal)
-        log_step(
-            proposal_id=proposal.id,
-            user_id=raw_event.user_id,
-            stage="MCP_EXECUTED",
-            actor="BELO_MCP",
-            summary=(
-                f"Ejecución automática completada ({receipt.status}). "
-                f"Tx hashes: {', '.join(receipt.tx_hashes)}."
-            ),
-            metadata=receipt.model_dump(mode="json"),
+            selected_route=None,
+            automatic=True,
         )
         notification = dispatch_notification(proposal, rules)
 
@@ -700,6 +690,165 @@ async def _process_event_pipeline(
         notification=notification,
         allocation_breakdown=decision.allocation_breakdown,
     )
+
+
+_background_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _mcp_audit_summary(receipt: ExecutionReceipt, *, automatic: bool) -> str:
+    """Build a clear audit_logs summary for Belo MCP execution or pending app approval."""
+    hashes = ", ".join(receipt.tx_hashes)
+    if receipt.belo_status == "AWAITING_BELO_APPROVAL":
+        url_hint = f" URL de aprobación: {receipt.belo_approval_url}." if receipt.belo_approval_url else ""
+        return (
+            f"Operación enviada a Belo; espera confirmación final en la app de Belo "
+            f"(AWAITING_BELO_APPROVAL).{url_hint} Referencias: {hashes}."
+        )
+    if receipt.belo_status == "EXECUTED" or receipt.status == "EXECUTED":
+        prefix = "Ejecución automática confirmada en Belo" if automatic else "Propuesta confirmada y ejecutada en Belo tras aprobación humana"
+        return f"{prefix} ({receipt.status}). Tx hashes: {hashes}."
+    prefix = "Ejecución automática completada" if automatic else "Propuesta ejecutada tras aprobación humana"
+    return f"{prefix} ({receipt.status}). Tx hashes: {hashes}."
+
+
+def _extract_pending_belo_confirm(receipt: ExecutionReceipt) -> tuple[str, str] | None:
+    """Extract ``(confirm_tool, tx_id)`` from an ``ExecutionReceipt`` awaiting Belo approval."""
+    for step in receipt.executed_steps:
+        if not isinstance(step, dict):
+            continue
+        mcp_resp = step.get("mcp_response")
+        if not isinstance(mcp_resp, dict):
+            continue
+        if mcp_resp.get("status") == "AWAITING_BELO_APPROVAL":
+            confirm_tool = str(mcp_resp.get("confirm_tool") or "").strip()
+            tx_id = str(mcp_resp.get("tx_id") or "").strip()
+            if confirm_tool and tx_id:
+                return confirm_tool, tx_id
+    return None
+
+
+async def _poll_belo_approval(
+    *,
+    proposal_id: str,
+    user_id: str,
+    approval_mode: Literal["AUTO_RULE", "HUMAN_APPROVED"],
+    signature: str,
+    receipt: ExecutionReceipt,
+    selected_route: Optional[RouteOption],
+    confirm_tool: str,
+    tx_id: str,
+) -> None:
+    """Background task that waits for Belo B2B approval and marks the proposal EXECUTED."""
+    try:
+        confirm_result = await executor_service.mcp_client.wait_for_approval(confirm_tool, tx_id)
+        new_hash = confirm_result.get("tx_hash")
+        tx_hashes = list(receipt.tx_hashes)
+        if new_hash and str(new_hash) not in tx_hashes:
+            tx_hashes.append(str(new_hash))
+        final_receipt = ExecutionReceipt(
+            proposal_id=receipt.proposal_id,
+            status="EXECUTED",
+            tx_hashes=tx_hashes,
+            executed_steps=receipt.executed_steps,
+            belo_approval_url=receipt.belo_approval_url,
+            belo_status="EXECUTED",
+            timestamp=datetime.now(timezone.utc),
+        )
+        updated = update_proposal_status(
+            proposal_id=proposal_id,
+            status="EXECUTED",
+            approval_mode=approval_mode,
+            signature=signature,
+            receipt=final_receipt,
+            selected_route=selected_route,
+        )
+        apply_proposal_to_balances(user_id, updated)
+        log_step(
+            proposal_id=proposal_id,
+            user_id=user_id,
+            stage="MCP_EXECUTED",
+            actor="BELO_MCP",
+            summary="Confirmación completada en Belo B2B",
+            metadata=final_receipt.model_dump(mode="json"),
+        )
+    except Exception as exc:
+        logger.warning("Error esperando confirmación en Belo B2B para %s: %s", proposal_id, exc)
+        update_proposal_status(proposal_id=proposal_id, status="FAILED")
+        log_step(
+            proposal_id=proposal_id,
+            user_id=user_id,
+            stage="MCP_EXECUTED",
+            actor="BELO_MCP",
+            summary=f"Error o expiración esperando confirmación en Belo B2B: {exc}",
+            metadata={"tx_id": tx_id, "confirm_tool": confirm_tool, "error": str(exc)},
+        )
+
+
+def _finalize_or_schedule_belo_approval(
+    *,
+    proposal_id: str,
+    user_id: str,
+    approval_mode: Literal["AUTO_RULE", "HUMAN_APPROVED"],
+    signature: str,
+    receipt: ExecutionReceipt,
+    selected_route: Optional[RouteOption],
+    automatic: bool,
+) -> ProposalResponse:
+    """Persist either EXECUTED immediately or PENDING_APPROVAL + background Belo polling."""
+    if receipt.belo_status == "AWAITING_BELO_APPROVAL" and receipt.belo_approval_url:
+        updated = update_proposal_status(
+            proposal_id=proposal_id,
+            status="PENDING_APPROVAL",
+            approval_mode=approval_mode,
+            signature=signature,
+            receipt=receipt,
+            selected_route=selected_route,
+        )
+        log_step(
+            proposal_id=proposal_id,
+            user_id=user_id,
+            stage="MCP_EXECUTED",
+            actor="BELO_MCP",
+            summary=_mcp_audit_summary(receipt, automatic=automatic),
+            metadata=receipt.model_dump(mode="json"),
+        )
+        pending_target = _extract_pending_belo_confirm(receipt)
+        if pending_target is not None:
+            confirm_tool, tx_id = pending_target
+            task = asyncio.create_task(
+                _poll_belo_approval(
+                    proposal_id=proposal_id,
+                    user_id=user_id,
+                    approval_mode=approval_mode,
+                    signature=signature,
+                    receipt=receipt,
+                    selected_route=selected_route,
+                    confirm_tool=confirm_tool,
+                    tx_id=tx_id,
+                )
+            )
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
+        return updated
+
+    updated = update_proposal_status(
+        proposal_id=proposal_id,
+        status="EXECUTED",
+        approval_mode=approval_mode,
+        signature=signature,
+        receipt=receipt,
+        selected_route=selected_route,
+    )
+    apply_proposal_to_balances(user_id, updated)
+    log_step(
+        proposal_id=proposal_id,
+        user_id=user_id,
+        stage="MCP_EXECUTED",
+        actor="BELO_MCP",
+        summary=_mcp_audit_summary(receipt, automatic=automatic),
+        metadata=receipt.model_dump(mode="json"),
+    )
+    return updated
 
 
 @app.get("/health")
@@ -1207,27 +1356,15 @@ async def _apply_decision(
             status_code=500, detail=f"Error al ejecutar la propuesta en Belo MCP: {exc}"
         ) from exc
 
-    updated = update_proposal_status(
+    return _finalize_or_schedule_belo_approval(
         proposal_id=proposal.id,
-        status="EXECUTED",
+        user_id=proposal.user_id,
         approval_mode="HUMAN_APPROVED",
         signature=approval.signature_hash,
         receipt=receipt,
         selected_route=route_to_execute,
+        automatic=False,
     )
-    apply_proposal_to_balances(proposal.user_id, updated)
-    log_step(
-        proposal_id=proposal.id,
-        user_id=proposal.user_id,
-        stage="MCP_EXECUTED",
-        actor="BELO_MCP",
-        summary=(
-            f"Propuesta ejecutada tras aprobación humana ({receipt.status}). "
-            f"Tx hashes: {', '.join(receipt.tx_hashes)}."
-        ),
-        metadata=receipt.model_dump(mode="json"),
-    )
-    return updated
 
 
 def _already_decided_message(status: str) -> str:

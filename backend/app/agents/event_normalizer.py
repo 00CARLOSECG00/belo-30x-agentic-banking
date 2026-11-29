@@ -53,23 +53,74 @@ _CHAIN_TO_BELO_ADDRESS_TYPE = {
     "bitcoin": "BITCOIN",
 }
 _KNOWN_CHAINS = ("arbitrum", "base", "polygon", "ethereum", "avalanche")
+_CANONICAL_BELO_TOKEN: dict[str, str] = {
+    "COP": "COLt",
+    "COL": "COLt",
+    "COLT": "COLt",
+    "ARS": "ARGt",
+    "ARG": "ARGt",
+    "ARGT": "ARGt",
+    "BRL": "BRAt",
+    "BRA": "BRAt",
+    "BRAT": "BRAt",
+    "MXN": "MEXt",
+    "MEX": "MEXt",
+    "MEXT": "MEXt",
+    "CLP": "CHLt",
+    "CHL": "CHLt",
+    "CHLT": "CHLt",
+    "BOB": "BOLt",
+    "BOL": "BOLt",
+    "BOLT": "BOLt",
+    "PEN": "PERt",
+    "PER": "PERt",
+    "PERT": "PERt",
+}
 _KNOWN_CURRENCIES = {
     "usdt": "USDT",
     "usdt0": "USDT0",
     "usdc": "USDC",
     "usd": "USDT",
+    "tether": "USDT",
+    "dolar": "USDT",
+    "dólar": "USDT",
     "dolares": "USDT",
     "dólares": "USDT",
     "argt": "ARGt",
+    "arg": "ARGt",
+    "ars": "ARGt",
+    "peso argentino": "ARGt",
+    "pesos argentinos": "ARGt",
     "brat": "BRAt",
+    "bra": "BRAt",
+    "brl": "BRAt",
+    "real": "BRAt",
+    "reales": "BRAt",
     "colt": "COLt",
+    "col": "COLt",
+    "cop": "COLt",
+    "peso colombiano": "COLt",
+    "pesos colombianos": "COLt",
     "mext": "MEXt",
+    "mex": "MEXt",
+    "mxn": "MEXt",
+    "peso mexicano": "MEXt",
+    "pesos mexicanos": "MEXt",
     "pert": "PERt",
+    "per": "PERt",
+    "pen": "PERt",
+    "sol": "PERt",
+    "soles": "PERt",
     "chlt": "CHLt",
+    "chl": "CHLt",
+    "clp": "CHLt",
+    "peso chileno": "CHLt",
+    "pesos chilenos": "CHLt",
     "bolt": "BOLt",
-    "ars": "ARS",
-    "brl": "BRL",
-    "reales": "BRL",
+    "bol": "BOLt",
+    "bob": "BOLt",
+    "boliviano": "BOLt",
+    "bolivianos": "BOLt",
 }
 
 _SYSTEM_PROMPT = """Eres un normalizador financiero estricto para Belo & Twin Stablecoins.
@@ -77,8 +128,8 @@ Recibes un evento crudo (texto en español o JSON de alerta MCP/Belo) y debes de
 - "source": uno de ["USER_PROMPT", "BELO_INCOMING", "MCP_ALERT"]
 - "event_type": uno de ["PAYMENT", "SAVING", "INVESTMENT", "SWAP", "BRIDGE", "INCOME_RECEIVED", "BELOTAG_TRANSFER", "PIX_PAYMENT"]
 - "amount": número o string decimal estrictamente mayor a 0 (ej: "35.00")
-- "from_currency": moneda/token origen (ej: "USDT", "USDC", "ARGt", "MEXt", "COLt", "ARS", "BRL")
-- "to_currency": moneda/token destino (ej: "USDT", "ARGt", "BRAt", "BRL")
+- "from_currency": moneda/token origen oficial de Belo MCP (ej: "USDT", "USDC", "ARGt", "MEXt", "COLt", "BRAt", "CHLt", "BOLt", "PERt")
+- "to_currency": moneda/token destino oficial de Belo MCP (ej: "USDT", "USDC", "ARGt", "MEXt", "COLt", "BRAt", "CHLt", "BOLt", "PERt")
 - "from_chain": red origen en minúsculas ("arbitrum", "base", "polygon", "ethereum", "avalanche"). Default: "arbitrum"
 - "to_chain": red destino en minúsculas. Default: igual a from_chain
 - "merchant_or_target": comercio, $belotag, llave PIX, pool Curve o vault Morpho
@@ -89,9 +140,19 @@ Recibes un evento crudo (texto en español o JSON de alerta MCP/Belo) y debes de
 - "is_recurring": booleano (true si es suscripción o cobro recurrente mensual)
 - "confidence_score": decimal entre 0 y 1 (ej: "0.95")
 
+Reglas de monedas (normaliza siempre al código oficial de Belo MCP, sin importar mayúsculas o lenguaje natural):
+- Si el usuario menciona pesos colombianos, COP, col o colt -> "COLt"
+- Si el usuario menciona pesos argentinos, ARS, arg o argt -> "ARGt"
+- Si el usuario menciona reales, BRL, bra o brat -> "BRAt"
+- Si el usuario menciona pesos mexicanos, MXN, mex o mext -> "MEXt"
+- Si el usuario menciona pesos chilenos, CLP, chl o chlt -> "CHLt"
+- Si el usuario menciona bolivianos, BOB, bol o bolt -> "BOLt"
+- Si el usuario menciona soles, PEN, per o pert -> "PERt"
+- Si el usuario menciona dólares, USD o tether -> "USDT" (o "USDC" si pide explícitamente USDC)
+
 Reglas:
 - Si el usuario menciona enviar a un @belotag, $belotag o tag de Belo -> event_type="BELOTAG_TRANSFER", belotag sin el @/$ inicial, address_type="BELOTAG".
-- Si el usuario menciona pagar por PIX, llave PIX o BRL -> event_type="PIX_PAYMENT", pix_key con la llave/QR y from_currency="BRL" (y to_currency="BRL").
+- Si el usuario menciona pagar por PIX, llave PIX o BRL -> event_type="PIX_PAYMENT", pix_key con la llave/QR y from_currency="BRAt" (y to_currency="BRAt").
 - Mapea redes blockchain a los enums exactos de Belo en address_type (polygon -> "POLYGON", arbitrum -> "ARBITRUM_ONE", ethereum -> "ETHEREUM", base -> "BASE", solana -> "SOLANA", tron -> "TRON").
 - Si el usuario dice "me llegaron", "recibí", "ingreso", "cobré", usa event_type="INCOME_RECEIVED" y category="INCOME".
 - Si es un puente entre redes distintas (ej. Arbitrum -> Base), usa event_type="BRIDGE" (o "SWAP" si también cambia moneda).
@@ -115,8 +176,17 @@ def _coerce_decimal(value: Any, default: Decimal) -> Decimal:
 
 
 def _normalize_currency(raw: str, default: str = "USDT") -> str:
-    key = raw.strip().lower()
-    return _KNOWN_CURRENCIES.get(key, raw.strip().upper() or default)
+    cleaned = raw.strip()
+    if not cleaned:
+        return default
+    upper = cleaned.upper()
+    if upper in _CANONICAL_BELO_TOKEN:
+        return _CANONICAL_BELO_TOKEN[upper]
+    key = cleaned.lower()
+    if key in _KNOWN_CURRENCIES:
+        val = _KNOWN_CURRENCIES[key]
+        return _CANONICAL_BELO_TOKEN.get(val.upper().strip(), val)
+    return _CANONICAL_BELO_TOKEN.get(upper, upper)
 
 
 def _normalize_from_dict(raw_event: RawEventInput, data: dict[str, Any]) -> NormalizedEvent:
@@ -202,31 +272,37 @@ def _heuristic_fallback(raw_event: RawEventInput) -> NormalizedEvent:
     # Extract amount
     amount = Decimal("50.00")
     amount_match = re.search(
-        r"(?:us\$|\$)?\s*(\d+(?:[.,]\d+)?)\s*(?:usdt0?|usdc|usd|argt|brat|colt|mext|pert|chlt|bolt|ars|dólares|dolares)?",
+        r"(?:us\$|\$)?\s*(\d+(?:[.,]\d+)?)\s*(?:usdt0?|usdc|usd|tether|d[oó]lar(?:es)?|argt|arg|ars|brat|bra|brl|reales?|colt|col|cop|mext|mex|mxn|pert|per|pen|soles?|chlt|chl|clp|bolt|bol|bob|pesos?)?",
         lower,
     )
     if amount_match:
         amount = _coerce_decimal(amount_match.group(1), Decimal("50.00"))
 
-    # Extract currencies
-    found_currencies: list[str] = []
+    # Extract currencies in order of appearance and normalize to canonical Belo tokens
+    currency_hits: list[tuple[int, str]] = []
     for token_pattern, canonical in [
         (r"\busdt0\b", "USDT0"),
-        (r"\busdt\b", "USDT"),
+        (r"\busdt\b|\btether\b", "USDT"),
         (r"\busdc\b", "USDC"),
-        (r"\bargt\b", "ARGt"),
-        (r"\bbrat\b", "BRAt"),
-        (r"\bcolt\b", "COLt"),
-        (r"\bmext\b", "MEXt"),
-        (r"\bpert\b", "PERt"),
-        (r"\bchlt\b", "CHLt"),
-        (r"\bbolt\b", "BOLt"),
-        (r"\bars\b", "ARS"),
-        (r"\bbrl\b|\breales\b", "BRL"),
-        (r"\busd\b|\bd[oó]lares\b", "USDT"),
+        (r"\bcolt\b|\bcop\b|\bcol\b|\bpesos?\s+colombianos?\b", "COLt"),
+        (r"\bargt\b|\bars\b|\barg\b|\bpesos?\s+argentinos?\b", "ARGt"),
+        (r"\bbrat\b|\bbrl\b|\bbra\b|\breal(?:es)?\b", "BRAt"),
+        (r"\bmext\b|\bmxn\b|\bmex\b|\bpesos?\s+mexicanos?\b", "MEXt"),
+        (r"\bchlt\b|\bclp\b|\bchl\b|\bpesos?\s+chilenos?\b", "CHLt"),
+        (r"\bbolt\b|\bbob\b|\bbol\b|\bbolivianos?\b", "BOLt"),
+        (r"\bpert\b|\bpen\b|\bper\b|\bsoles?\b", "PERt"),
+        (r"\busd\b|\bd[oó]lar(?:es)?\b", "USDT"),
     ]:
-        if re.search(token_pattern, lower) and canonical not in found_currencies:
-            found_currencies.append(canonical)
+        match = re.search(token_pattern, lower)
+        if match:
+            normalized_tok = _CANONICAL_BELO_TOKEN.get(canonical.upper().strip(), canonical)
+            currency_hits.append((match.start(), normalized_tok))
+
+    currency_hits.sort(key=lambda item: item[0])
+    found_currencies: list[str] = []
+    for _, tok in currency_hits:
+        if tok not in found_currencies:
+            found_currencies.append(tok)
 
     from_currency = found_currencies[0] if found_currencies else "USDT"
     to_currency = found_currencies[1] if len(found_currencies) > 1 else from_currency
