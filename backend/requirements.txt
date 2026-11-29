@@ -106,5 +106,4 @@ websockets==15.0.1
 yarl==1.25.1
 
 fpdf2>=2.8.2
-pypdf>=5.0.0
-rapidocr-onnxruntime>=1.4.0
+pypdf>=4.0.0
