@@ -26,7 +26,16 @@ _HIGH_RISK_KEYWORDS: tuple[str, ...] = (
     "scam",
     "unverified_drainer",
     "desconocido_sospechoso",
+    "sospechoso",
+    "fraude",
+    "ransom",
 )
+
+_TRANSFER_EVENT_TYPES: frozenset[str] = frozenset({"BELOTAG_TRANSFER", "PIX_PAYMENT"})
+
+
+def _normalize_recipient(value: Optional[str]) -> str:
+    return (value or "").strip().lstrip("$@").lower()
 
 
 def detect_anomaly(
@@ -47,7 +56,10 @@ def detect_anomaly(
         return False, ""
 
     merchant_lower = event.merchant_or_target.strip().lower()
-    allowed_merchants_lower = {m.strip().lower() for m in rules.allowed_merchants}
+    allowed_merchants_lower = {m.strip().lower() for m in rules.allowed_merchants if m.strip()}
+    allowed_recipients_norm = {
+        _normalize_recipient(m) for m in rules.allowed_merchants if _normalize_recipient(m)
+    }
     allowed_chains_lower = {c.strip().lower() for c in rules.allowed_chains}
 
     # 1. Explicit high-risk / malicious target indicators
@@ -57,6 +69,29 @@ def detect_anomaly(
             f"Retención preventiva: el destino '{event.merchant_or_target}' presenta "
             "indicadores de alto riesgo o comercio potencialmente fraudulento.",
         )
+
+    # 1b. Outgoing transfer to a recipient NOT in trusted_recipients / whitelist -> SUSPICIOUS_HOLD
+    is_transfer = event.event_type in _TRANSFER_EVENT_TYPES or (
+        event.event_type == "PAYMENT" and event.category == "TRANSFER"
+    )
+    if is_transfer:
+        recipient_candidates = {
+            norm
+            for norm in (
+                _normalize_recipient(event.merchant_or_target),
+                _normalize_recipient(event.belotag),
+                _normalize_recipient(event.pix_key),
+            )
+            if norm
+        }
+        is_whitelisted_recipient = bool(recipient_candidates & allowed_recipients_norm)
+        if not is_whitelisted_recipient:
+            return (
+                True,
+                f"Retención preventiva: transferencia hacia '{event.merchant_or_target}' "
+                "fuera de tu lista de destinatarios confiables (whitelist). "
+                "Requiere validación de comprobante por OCR antes de habilitar la aprobación.",
+            )
 
     # 2. Extreme amount exceeding anomaly threshold (multiplier * 150 USD baseline)
     anomaly_limit = rules.anomaly_threshold_multiplier * _BASELINE_TX_USD

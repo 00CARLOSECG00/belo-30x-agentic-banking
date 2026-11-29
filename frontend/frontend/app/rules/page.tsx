@@ -593,10 +593,14 @@ export default function Rules() {
               <div className="section-kicker">
                 <ShieldCheck size={13} /> LISTA DE CONFIANZA
               </div>
-              <h2>Comercios confiables</h2>
+              <h2>Comercios y destinatarios confiables</h2>
             </div>
           </div>
-          <p>Los pagos a estos comercios siguen tus reglas automáticamente.</p>
+          <p>
+            Los pagos y transferencias a esta whitelist siguen tus reglas sin retención. Las
+            transferencias a destinatarios fuera de esta lista entran en retención de seguridad
+            (SUSPICIOUS_HOLD) y exigen comprobante OCR.
+          </p>
           <div className="merchant-list">
             {rules.allowed_merchants.map((merchant) => (
               <span key={merchant} className="merchant-chip">
