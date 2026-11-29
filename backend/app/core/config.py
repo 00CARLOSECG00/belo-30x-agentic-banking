@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     MOCK_MODE: bool = True
     DRY_RUN: bool = True
 
+    # Belo MCP (Streamable HTTP). Leave the key empty to omit Authorization.
+    BELO_MCP_URL: str = "https://b2b.belo.app/mcp"
+    BELO_MCP_API_KEY: str = ""
+
     # UC10: external alerts. Only the account named in ALERT_BELOTAG is notified.
     ALERT_BELOTAG: str = ""
     TELEGRAM_BOT_TOKEN: str = ""

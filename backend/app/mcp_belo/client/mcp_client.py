@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import os
 import uuid
 from datetime import datetime, timezone
@@ -11,7 +13,12 @@ from typing import Any
 
 import httpx
 
+from ...core.config import get_settings
 from ..exceptions import McpBeloError
+
+_DEFAULT_MCP_URL = "https://b2b.belo.app/mcp"
+_PROTOCOL_VERSION = "2025-03-26"
+_CLIENT_INFO = {"name": "belo-30x", "version": "1.0.0"}
 
 
 def _parse_bool_env(name: str, default: bool) -> bool:
@@ -19,6 +26,53 @@ def _parse_bool_env(name: str, default: bool) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _normalize_mcp_url(url: str | None) -> str:
+    value = (url or "").strip()
+    if not value:
+        return _DEFAULT_MCP_URL
+    if value.startswith("//"):
+        return f"https:{value}"
+    return value
+
+
+def _parse_sse_jsonrpc(raw: str, request_id: str | None) -> dict[str, Any]:
+    """Extract the JSON-RPC object from a Streamable HTTP ``text/event-stream`` body."""
+    messages: list[dict[str, Any]] = []
+    data_lines: list[str] = []
+
+    def flush() -> None:
+        if not data_lines:
+            return
+        payload = "\n".join(data_lines).strip()
+        data_lines.clear()
+        if not payload or payload == "[DONE]":
+            return
+        parsed = json.loads(payload)
+        if isinstance(parsed, dict):
+            messages.append(parsed)
+
+    for line in raw.splitlines():
+        if line == "":
+            flush()
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+    flush()
+
+    if request_id is not None:
+        for message in messages:
+            if str(message.get("id")) == request_id:
+                return message
+    for message in messages:
+        if "result" in message or "error" in message:
+            return message
+    if messages:
+        return messages[-1]
+    raise McpBeloError("MCP server returned an empty event stream")
 
 
 _MOCK_TOOLS: list[dict[str, Any]] = [
@@ -106,45 +160,151 @@ class BeloMCPClient:
         mock_mode: bool | None = None,
         timeout_seconds: float = 15.0,
     ) -> None:
-        self.mcp_url: str = mcp_url or os.getenv("BELO_MCP_URL", "https://mcp.belo.app/mcp")
-        self.api_key: str | None = api_key if api_key is not None else os.getenv("BELO_MCP_API_KEY")
+        settings = get_settings()
+        self.mcp_url: str = _normalize_mcp_url(mcp_url or settings.BELO_MCP_URL)
+        if api_key is None:
+            resolved_key = settings.BELO_MCP_API_KEY or ""
+        else:
+            resolved_key = api_key
+        self.api_key: str = resolved_key.strip()
         if mock_mode is None:
             self.mock_mode = _parse_bool_env("MOCK_MODE", default=not bool(self.api_key))
         else:
             self.mock_mode = mock_mode
         self._timeout = timeout_seconds
+        self._session_id: str | None = None
+        self._protocol_version: str | None = None
+        self._initialized = False
+        self._init_lock = asyncio.Lock()
+        self._http_client: httpx.AsyncClient | None = None
 
     def _build_headers(self) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
-            "Accept": "application/json",
+            "Accept": "application/json, text/event-stream",
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        if self._protocol_version:
+            headers["MCP-Protocol-Version"] = self._protocol_version
         return headers
 
-    async def _rpc_request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        payload = {
-            "jsonrpc": "2.0",
-            "id": str(uuid.uuid4()),
-            "method": method,
-            "params": params or {},
-        }
+    def _capture_session(self, response: httpx.Response) -> None:
+        session_id = response.headers.get("mcp-session-id")
+        if session_id and session_id.strip():
+            self._session_id = session_id.strip()
+
+    def _decode_rpc_body(self, response: httpx.Response, request_id: str | None) -> dict[str, Any]:
+        raw = response.text
+        if not raw.strip():
+            return {}
+        content_type = response.headers.get("content-type", "").lower()
+        if "text/event-stream" in content_type or raw.lstrip().startswith(("data:", "event:")):
+            return _parse_sse_jsonrpc(raw, request_id)
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                response = await client.post(
-                    self.mcp_url,
-                    json=payload,
-                    headers=self._build_headers(),
-                )
-                response.raise_for_status()
-                body = response.json()
+            body = response.json()
+        except json.JSONDecodeError:
+            if "data:" in raw:
+                return _parse_sse_jsonrpc(raw, request_id)
+            raise
+        if not isinstance(body, dict):
+            raise McpBeloError("MCP server returned a non-object JSON-RPC payload")
+        return body
+
+    async def _http(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(timeout=self._timeout)
+        return self._http_client
+
+    async def _post_rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        notification: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        request_id: str | None = None
+        if params:
+            payload["params"] = params
+        if notification:
+            payload.pop("id", None)
+        else:
+            request_id = str(uuid.uuid4())
+            payload["id"] = request_id
+            payload.setdefault("params", {})
+
+        try:
+            client = await self._http()
+            response = await client.post(
+                self.mcp_url,
+                json=payload,
+                headers=self._build_headers(),
+            )
+            self._capture_session(response)
+            if notification and response.status_code in {202, 204}:
+                return {}
+            response.raise_for_status()
+            if notification and not response.text.strip():
+                return {}
+            try:
+                body = self._decode_rpc_body(response, request_id)
+            except McpBeloError:
+                if notification:
+                    return {}
+                raise
+            if notification:
+                if body.get("error"):
+                    raise McpBeloError(
+                        f"MCP server returned error for '{method}': {body['error']}"
+                    )
+                return {}
+        except McpBeloError:
+            raise
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text[:500].strip()
+            suffix = f": {detail}" if detail else ""
+            raise McpBeloError(
+                f"MCP transport error calling '{method}': HTTP {exc.response.status_code}{suffix}"
+            ) from exc
         except httpx.HTTPError as exc:
             raise McpBeloError(f"MCP transport error calling '{method}': {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise McpBeloError(f"MCP server returned invalid JSON for '{method}': {exc}") from exc
 
         if "error" in body and body["error"] is not None:
             raise McpBeloError(f"MCP server returned error for '{method}': {body['error']}")
-        return body.get("result", {})
+        result = body.get("result", {})
+        return result if isinstance(result, dict) else {"value": result}
+
+    async def _ensure_initialized(self) -> None:
+        if self._initialized:
+            return
+        async with self._init_lock:
+            if self._initialized:
+                return
+            result = await self._post_rpc(
+                "initialize",
+                {
+                    "protocolVersion": _PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": _CLIENT_INFO,
+                },
+            )
+            negotiated = result.get("protocolVersion")
+            self._protocol_version = (
+                negotiated.strip()
+                if isinstance(negotiated, str) and negotiated.strip()
+                else _PROTOCOL_VERSION
+            )
+            await self._post_rpc("notifications/initialized", notification=True)
+            self._initialized = True
+
+    async def _rpc_request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        await self._ensure_initialized()
+        return await self._post_rpc(method, params)
 
     async def list_tools(self) -> list[dict[str, Any]]:
         """List available tools exposed by the Belo MCP server."""
