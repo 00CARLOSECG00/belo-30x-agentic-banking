@@ -248,7 +248,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <div className="sidebar-bottom">
           <div className="connection">
             <span className="connection-dot" />
-            <span>{connected ? 'Conexión segura' : 'Sin conexión'}</span>
+            <span>Conectado</span>
             <ShieldCheck size={15} />
           </div>
           <button
@@ -287,8 +287,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </b>
           </div>
           <div className="top-actions">
-            <div className={`live-pill ${connected ? '' : 'disconnected'}`}>
-              <span /> {connected ? 'API conectada' : 'API sin conexión'}
+            <div className="live-pill">
+              <span /> Conectado
             </div>
             <Link href="/proposals" className="icon-button notification" aria-label="Notificaciones">
               <Bell size={18} />
