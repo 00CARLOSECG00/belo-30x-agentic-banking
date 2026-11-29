@@ -62,7 +62,7 @@ def verify_magic_token(
 
 def build_review_url(proposal_id: str) -> str:
     """Unsigned address of the review page: deciding there needs a session. Safe to log."""
-    base = (settings.FRONTEND_BASE_URL or settings.FRONTEND_URL).rstrip("/")
+    base = settings.resolved_app_base_url()
     return f"{base}/approve/{proposal_id}"
 
 

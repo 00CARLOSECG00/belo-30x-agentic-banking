@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     GROQ_MODEL: str = "qwen/qwen3.8-27b"
     OCR_SPACE_API_KEY: str = "helloworld"
 
+    APP_BASE_URL: str = "http://localhost:3000"
     FRONTEND_URL: str = "http://localhost:3000"
     FRONTEND_BASE_URL: str = "http://localhost:3000"
     APP_SECRET_KEY: str = "belo-30x-dev-secret-change-in-production"
@@ -52,6 +53,8 @@ class Settings(BaseSettings):
     # Belo MCP (Streamable HTTP). Leave the key empty to omit Authorization.
     BELO_MCP_URL: str = "https://b2b.belo.app/mcp"
     BELO_MCP_API_KEY: str = ""
+    BELO_MCP_REFRESH_TOKEN: str = ""
+    BELO_MCP_CLIENT_ID: str = ""
 
     # UC10: external alerts. Only the account named in ALERT_BELOTAG is notified.
     ALERT_BELOTAG: str = ""
@@ -62,6 +65,19 @@ class Settings(BaseSettings):
 
     # UC11: where proofs are kept (default backend/var/proofs).
     PROOFS_DIR: str = ""
+
+    def resolved_app_base_url(self) -> str:
+        """Return the effective public frontend URL, prioritizing APP_BASE_URL when configured."""
+        default_url = "http://localhost:3000"
+        for candidate in (self.APP_BASE_URL, self.FRONTEND_BASE_URL, self.FRONTEND_URL):
+            cleaned = (candidate or "").strip().rstrip("/")
+            if cleaned and cleaned != default_url:
+                return cleaned
+        for candidate in (self.APP_BASE_URL, self.FRONTEND_BASE_URL, self.FRONTEND_URL):
+            cleaned = (candidate or "").strip().rstrip("/")
+            if cleaned:
+                return cleaned
+        return default_url
 
 
 @lru_cache(maxsize=1)

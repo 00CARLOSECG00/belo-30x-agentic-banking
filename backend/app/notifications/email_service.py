@@ -49,7 +49,7 @@ def should_send_magic_link_email(proposal: ProposalResponse) -> bool:
 
 def build_email_magic_links(proposal: ProposalResponse) -> dict[str, str]:
     """Generate signed short-lived JWT approve & reject URLs for a proposal."""
-    base_url = (settings.FRONTEND_BASE_URL or settings.FRONTEND_URL).rstrip("/")
+    base_url = settings.resolved_app_base_url()
     approve_token = create_magic_link_token(
         proposal_id=proposal.id,
         user_id=proposal.user_id,

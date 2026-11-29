@@ -132,19 +132,22 @@ app = FastAPI(
 
 _cors_origins = list(
     dict.fromkeys(
-        [
+        origin
+        for origin in (
             "http://localhost:3000",
             "http://127.0.0.1:3000",
-            settings.FRONTEND_URL.rstrip("/"),
-            settings.FRONTEND_BASE_URL.rstrip("/"),
-        ]
+            settings.APP_BASE_URL.strip().rstrip("/"),
+            settings.FRONTEND_URL.strip().rstrip("/"),
+            settings.FRONTEND_BASE_URL.strip().rstrip("/"),
+        )
+        if origin
     )
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1)(:\d+)?|https://.*\.vercel\.app)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

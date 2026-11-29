@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import uuid
@@ -17,7 +18,10 @@ import httpx
 from ...core.config import get_settings
 from ..exceptions import McpBeloError
 
+logger = logging.getLogger(__name__)
+
 _DEFAULT_MCP_URL = "https://b2b.belo.app/mcp"
+_BIFROST_TOKEN_URL = "https://bifrost.belo.app/oauth/token"
 _PROTOCOL_VERSION = "2025-03-26"
 _CLIENT_INFO = {"name": "belo-30x", "version": "1.0.0"}
 _BIFROST_URL_RE = re.compile(r"https://bifrost\.belo\.app/oauth/consent/[^\s\"']+")
@@ -239,6 +243,8 @@ class BeloMCPClient:
         else:
             resolved_key = api_key
         self.api_key: str = resolved_key.strip()
+        self.refresh_token: str = (settings.BELO_MCP_REFRESH_TOKEN or "").strip()
+        self.client_id: str = (settings.BELO_MCP_CLIENT_ID or "").strip()
         if mock_mode is None:
             self.mock_mode = _parse_bool_env("MOCK_MODE", default=not bool(self.api_key))
         else:
@@ -248,6 +254,7 @@ class BeloMCPClient:
         self._protocol_version: str | None = None
         self._initialized = False
         self._init_lock = asyncio.Lock()
+        self._refresh_lock = asyncio.Lock()
         self._http_client: httpx.AsyncClient | None = None
 
     def _build_headers(self) -> dict[str, str]:
@@ -290,12 +297,56 @@ class BeloMCPClient:
             self._http_client = httpx.AsyncClient(timeout=self._timeout)
         return self._http_client
 
+    async def _refresh_access_token(self, *, failed_token: str | None = None) -> bool:
+        """Refresh the Belo MCP OAuth access token via Bifrost when an HTTP 401 occurs."""
+        async with self._refresh_lock:
+            if failed_token is not None and self.api_key and self.api_key != failed_token:
+                return True
+            if not self.refresh_token or not self.client_id:
+                logger.warning(
+                    "Belo MCP devolvió HTTP 401 pero faltan BELO_MCP_REFRESH_TOKEN o BELO_MCP_CLIENT_ID."
+                )
+                return False
+            try:
+                client = await self._http()
+                response = await client.post(
+                    _BIFROST_TOKEN_URL,
+                    data={
+                        "grant_type": "refresh_token",
+                        "client_id": self.client_id,
+                        "refresh_token": self.refresh_token,
+                    },
+                    headers={"Accept": "application/json"},
+                )
+                response.raise_for_status()
+                payload = response.json()
+            except Exception as exc:
+                logger.warning("No se pudo refrescar el token OAuth de Belo MCP: %s", exc)
+                return False
+
+            if not isinstance(payload, dict):
+                return False
+            new_access_token = str(payload.get("access_token") or "").strip()
+            if not new_access_token:
+                logger.warning("Belo OAuth refresh respondió sin access_token.")
+                return False
+
+            self.api_key = new_access_token
+            new_refresh_token = str(payload.get("refresh_token") or "").strip()
+            if new_refresh_token:
+                self.refresh_token = new_refresh_token
+            self._session_id = None
+            self._initialized = False
+            logger.info("Token OAuth de Belo MCP refrescado exitosamente en memoria.")
+            return True
+
     async def _post_rpc(
         self,
         method: str,
         params: dict[str, Any] | None = None,
         *,
         notification: bool = False,
+        _retry_on_401: bool = True,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         request_id: str | None = None
@@ -308,6 +359,7 @@ class BeloMCPClient:
             payload["id"] = request_id
             payload.setdefault("params", {})
 
+        token_used = self.api_key
         try:
             client = await self._http()
             response = await client.post(
@@ -315,6 +367,16 @@ class BeloMCPClient:
                 json=payload,
                 headers=self._build_headers(),
             )
+            if response.status_code == 401 and _retry_on_401:
+                if await self._refresh_access_token(failed_token=token_used):
+                    if method != "initialize":
+                        await self._ensure_initialized()
+                    return await self._post_rpc(
+                        method,
+                        params,
+                        notification=notification,
+                        _retry_on_401=False,
+                    )
             self._capture_session(response)
             if notification and response.status_code in {202, 204}:
                 return {}
